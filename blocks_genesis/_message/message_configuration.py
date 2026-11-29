@@ -107,10 +107,13 @@ class MessageConfiguration(BaseModel):
 
 
 def _get_provider(connection_string: str) -> str:
-    """Detects the messaging provider from the connection string prefix (amqp:// or amqps://, any case)."""
+    """Detects the messaging provider from the connection string prefix (amqp:// or amqps://, any case).
+
+    Surrounding whitespace is ignored.
+    """
     if not isinstance(connection_string, str):
         return "azure"
-    lowered = connection_string.lower()
+    lowered = connection_string.strip().lower()
     if lowered.startswith(("amqp://", "amqps://")):
         return "rabbitmq"
     return "azure"
