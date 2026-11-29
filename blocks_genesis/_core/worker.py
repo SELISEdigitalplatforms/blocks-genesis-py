@@ -16,6 +16,7 @@ from blocks_genesis._message.rabbit_mq.rabbit_message_client import RabbitMessag
 from blocks_genesis._message.rabbit_mq.rabbit_message_worker import RabbitMessageWorker
 from blocks_genesis._message.event_registry import EventRegistry
 from blocks_genesis._message.message_configuration import MessageConfiguration
+from blocks_genesis._core.loop_watchdog import start_loop_watchdog, stop_loop_watchdog
 from blocks_genesis._lmt.log_config import configure_logger
 from blocks_genesis._lmt.mongo_log_exporter import MongoHandler
 from blocks_genesis._lmt.tracing import configure_tracing
@@ -60,6 +61,7 @@ class WorkerConsoleApp:
             self.logger.info("Secrets loaded successfully")
             
             configure_logger()
+            start_loop_watchdog()
             self.logger.info("Logger configured")
 
             configure_tracing()
@@ -123,6 +125,8 @@ class WorkerConsoleApp:
             self.logger.info("Stopping Message Worker...")
             await self.message_worker.stop()
             self.logger.info("Message Worker stopped.")
+
+        stop_loop_watchdog()
 
         if hasattr(MongoHandler, '_mongo_logger') and MongoHandler._mongo_logger:
             self.logger.info("Stopping Mongo log exporter...")

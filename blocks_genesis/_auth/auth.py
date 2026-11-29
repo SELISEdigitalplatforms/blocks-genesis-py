@@ -545,6 +545,31 @@ def certificate_validity_error(certificate, now: Optional[datetime] = None) -> O
     return None
 
 
+# Parsing a password-protected PKCS#12 costs tens of milliseconds of CPU on the event loop,
+# so a certificate is parsed once per process and reused. The key is a hash of the bytes and
+# the password: a rotated certificate or a changed password parses again.
+PARSED_CERTIFICATE_CACHE_MAX_ENTRIES = 4096
+_parsed_certificates: Dict[Tuple[bytes, str], Any] = {}
+
+
+def parse_certificate(certificate_data: bytes, password: Optional[str] = None):
+    """create_certificate with a per-process cache. Only a parsed certificate is cached."""
+    if not certificate_data:
+        return create_certificate(certificate_data, password)
+
+    key = (hashlib.sha256(certificate_data).digest(), str(password or ""))
+    certificate = _parsed_certificates.get(key)
+    if certificate is not None:
+        return certificate
+
+    certificate = create_certificate(certificate_data, password)
+    if certificate is not None:
+        if len(_parsed_certificates) >= PARSED_CERTIFICATE_CACHE_MAX_ENTRIES:
+            _parsed_certificates.clear()
+        _parsed_certificates[key] = certificate
+    return certificate
+
+
 def _certificate_cache_ttl(certificate, cap: int) -> int:
     """The cap, or the seconds the certificate has left if fewer."""
     remaining = certificate.not_valid_after_utc - datetime.now(timezone.utc)
@@ -608,7 +633,7 @@ async def get_tenant_cert(cache_client: CacheClient, tenant: Tenant, tenant_id: 
     if not cert_bytes:
         return None
 
-    certificate = create_certificate(cert_bytes, tenant.jwt_token_parameters.public_certificate_password)
+    certificate = parse_certificate(cert_bytes, tenant.jwt_token_parameters.public_certificate_password)
     if certificate is None:
         return None
 
@@ -653,7 +678,7 @@ async def validate_jwt_token(
         raise HTTPException(500, "Failed to load certificate")
     
     # Create certificate and extract public key
-    cert = create_certificate(cert_bytes, tenant.jwt_token_parameters.public_certificate_password)
+    cert = parse_certificate(cert_bytes, tenant.jwt_token_parameters.public_certificate_password)
     if not cert:
         raise HTTPException(500, "Failed to load certificate")
 
@@ -674,7 +699,7 @@ async def validate_jwt_token(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     ).decode('utf-8')
-    
+
     # Decode and validate
     try:
         payload = jwt.decode(
@@ -900,7 +925,7 @@ async def _resolve_certificate_key(
             return None
         fetched = True
 
-    certificate = create_certificate(certificate_data, password)
+    certificate = parse_certificate(certificate_data, password)
     if certificate is None:
         # create_certificate tries PKCS#12 first and falls back to a bare certificate,
         # so arriving here means neither worked. A wrong passphrase looks exactly like
