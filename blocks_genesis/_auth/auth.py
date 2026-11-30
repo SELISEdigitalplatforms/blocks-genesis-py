@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import json
 import logging
 import asyncio
@@ -1492,6 +1493,19 @@ async def check_standard_access(
     return has_access
 
 
+async def _db_call(db_context: DbContext, collection_name: str, tenant_id: Optional[str], method: str, *args):
+    """One database call that does not block the event loop. The async collection is used when the
+    provider has one; a provider without it (an older wrapper) hands out the synchronous collection,
+    and the call then runs on a worker thread."""
+    get_async_collection = getattr(db_context, "get_async_collection", None)
+    if inspect.iscoroutinefunction(get_async_collection):
+        collection = await get_async_collection(collection_name, tenant_id=tenant_id)
+        return await getattr(collection, method)(*args)
+    collection = await db_context.get_collection(collection_name, tenant_id=tenant_id)
+    result = await asyncio.to_thread(getattr(collection, method), *args)
+    return await result if inspect.isawaitable(result) else result
+
+
 async def _check_quota(
     context: BlocksContext,
     resource_name: str,
@@ -1504,9 +1518,9 @@ async def _check_quota(
     configured for the resource, or when the limit cannot be read.
     """
     try:
-        collection = await db_context.get_collection("ResourceLimits", tenant_id=context.tenant_id)
-        
-        resource_limit = await collection.find_one({"Resource": resource_name})
+        resource_limit = await _db_call(
+            db_context, "ResourceLimits", context.tenant_id, "find_one", {"Resource": resource_name}
+        )
         if not resource_limit:
             return True  # No limit configured, allow access
         
@@ -1549,7 +1563,6 @@ async def _check_permission(
         if not effective_tenant_id:
             return False
 
-        collection = await db_context.get_collection("Permissions", tenant_id=effective_tenant_id)
         organization_id = getattr(bc, 'organization_id', None) if bc else None
         if not organization_id or not str(organization_id).strip():
             organization_id = "default"
@@ -1586,7 +1599,7 @@ async def _check_permission(
             "$or": or_conditions
         }
 
-        count = await collection.count_documents(query)
+        count = await _db_call(db_context, "Permissions", effective_tenant_id, "count_documents", query)
         has_access = count > 0
 
         if not has_access:

@@ -12,7 +12,7 @@ from blocks_genesis._cache.redis_client import RedisClient
 from blocks_genesis._core.configuration import get_setting_list, is_local_deployment
 from blocks_genesis._core.loop_watchdog import start_loop_watchdog, stop_loop_watchdog
 from blocks_genesis._core.secret_loader import SecretLoader, get_blocks_secret
-from blocks_genesis._database.db_context import DbContext
+from blocks_genesis._database.db_context import DbContext, close_async_database_clients
 from blocks_genesis._database.mongo_context import MongoDbContextProvider
 from blocks_genesis._lmt.log_config import configure_logger
 from blocks_genesis._lmt.mongo_log_exporter import MongoHandler
@@ -98,6 +98,7 @@ def fast_api_app(lifespan, **kwargs: FastAPI) -> FastAPI:
 async def close_lifespan():
     logger.info("Shutting down services...")
     stop_loop_watchdog()
+    await close_async_database_clients()
 
     try:
         await RabbitMessageClient.get_instance().close()

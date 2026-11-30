@@ -7,7 +7,7 @@ from typing import Any, Dict, Type, Union
 from blocks_genesis._cache.cache_provider import CacheProvider
 from blocks_genesis._cache.redis_client import RedisClient
 from blocks_genesis._core.secret_loader import SecretLoader, get_blocks_secret
-from blocks_genesis._database.db_context import DbContext
+from blocks_genesis._database.db_context import DbContext, close_async_database_clients
 from blocks_genesis._database.mongo_context import MongoDbContextProvider
 from blocks_genesis._message.azure.azure_message_client import AzureMessageClient
 from blocks_genesis._message.azure.azure_message_worker import AzureMessageWorker
@@ -127,6 +127,7 @@ class WorkerConsoleApp:
             self.logger.info("Message Worker stopped.")
 
         stop_loop_watchdog()
+        await close_async_database_clients()
 
         if hasattr(MongoHandler, '_mongo_logger') and MongoHandler._mongo_logger:
             self.logger.info("Stopping Mongo log exporter...")
