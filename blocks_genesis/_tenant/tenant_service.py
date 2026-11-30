@@ -58,6 +58,7 @@ class TenantService:
     TENANT_CACHE_UPDATE_ACTION_UPSERT = "upsert"
     TENANT_CACHE_UPDATE_ACTION_REMOVE = "remove"
     _clock = staticmethod(time.monotonic)
+    _domain_index: Optional[Dict[str, list]] = None
 
     def __init__(self):
         self._blocks_secret = get_blocks_secret()
@@ -206,17 +207,33 @@ class TenantService:
 
     def _match_domain_in_cache(self, normalized: str) -> Optional[Tenant]:
         # A tenant that verified the domain wins over one that only claims it.
-        matches = []
-        for tenant in self._tenant_cache.values():
-            apps = [
-                app for app in (tenant.applications or [])
-                if app.domain and _normalize_domain(app.domain) == normalized
-            ]
-            if apps:
-                matches.append((tenant, any(app.is_domain_verified for app in apps)))
+        matches = [
+            (tenant, verified)
+            for tenant_id, verified in self._domain_matches().get(normalized, ())
+            if (tenant := self._tenant_cache.get(tenant_id)) is not None
+        ]
         if matches:
             return next((t for t, verified in matches if verified), matches[0][0])
         return None
+
+    def _domain_matches(self) -> Dict[str, list]:
+        """Domain -> [(tenant id, verified)] in cache order; built once and rebuilt only when a domain changes."""
+        if self._domain_index is None:
+            index: Dict[str, list] = {}
+            for tenant in self._tenant_cache.values():
+                for domain, verified in self._tenant_domains(tenant).items():
+                    index.setdefault(domain, []).append((tenant.tenant_id, verified))
+            self._domain_index = index
+        return self._domain_index
+
+    @staticmethod
+    def _tenant_domains(tenant: Tenant) -> Dict[str, bool]:
+        domains: Dict[str, bool] = {}
+        for app in tenant.applications or []:
+            if app.domain:
+                key = _normalize_domain(app.domain)
+                domains[key] = domains.get(key, False) or app.is_domain_verified
+        return domains
 
     async def get_db_connection(self, tenant_id: str) -> Tuple[Optional[str], Optional[str]]:
         tenant = await self.get_tenant(tenant_id)
@@ -282,6 +299,9 @@ class TenantService:
         return loaded is not None and self._clock() - loaded >= TENANT_REVALIDATION_INTERVAL_SECONDS
 
     def _cache_tenant(self, tenant: Tenant) -> None:
+        previous = self._tenant_cache.get(tenant.tenant_id)
+        if previous is None or self._tenant_domains(previous) != self._tenant_domains(tenant):
+            self._domain_index = None
         self._tenant_cache[tenant.tenant_id] = tenant
         self._tenant_loaded_at[tenant.tenant_id] = self._clock()
         self._unknown_tenants.pop(_unknown_key(tenant.tenant_id), None)
