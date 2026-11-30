@@ -404,8 +404,9 @@ def _console_formatter():
     try:
         with patch(LC + "MongoHandler"), patch(LC + "TraceContextFilter"):
             log_config.configure_logger()
-            return root.handlers[0].formatter
+            return root.handlers[0].target.formatter
     finally:
+        log_config.stop_background_logging()
         root.handlers[:] = saved
         root.setLevel(level)
 

@@ -426,9 +426,9 @@ async def authenticate(
     is_external = provider is not None
     Activity.set_current_property("baggage.IsThirdPartyToken", str(is_external))
 
-    _logger.info(
-        f"User {blocks_context.user_id} authenticated for tenant {blocks_context.tenant_id} "
-        f"(third_party={is_external})"
+    _logger.debug(
+        "User %s authenticated for tenant %s (third_party=%s)",
+        blocks_context.user_id, blocks_context.tenant_id, is_external,
     )
 
     return payload

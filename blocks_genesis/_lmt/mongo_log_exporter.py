@@ -127,7 +127,7 @@ class MongoBatchLogger:
 
     def enqueue(self, record: logging.LogRecord):
         doc = {
-            "Timestamp": datetime.now(timezone.utc),
+            "Timestamp": datetime.fromtimestamp(record.created, timezone.utc),
             "Level": record.levelname,
             "Message": record.getMessage(),
             "TenantId": record.TenantId or "miscellaneous",
@@ -164,7 +164,15 @@ class MongoBatchLogger:
                 batch = []
             self._report_dropped()
 
-        # flush remaining logs on shutdown
+        # flush remaining logs on shutdown: the batch in hand and everything still queued
+        while True:
+            try:
+                batch.append(self.queue.get_nowait())
+            except Empty:
+                break
+            if len(batch) >= self.batch_size:
+                self._insert_batch(batch)
+                batch = []
         if batch:
             self._insert_batch(batch)
         self._report_dropped(force=True)

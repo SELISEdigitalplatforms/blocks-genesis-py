@@ -14,7 +14,7 @@ from blocks_genesis._core.loop_watchdog import start_loop_watchdog, stop_loop_wa
 from blocks_genesis._core.secret_loader import SecretLoader, get_blocks_secret
 from blocks_genesis._database.db_context import DbContext, close_async_database_clients
 from blocks_genesis._database.mongo_context import MongoDbContextProvider
-from blocks_genesis._lmt.log_config import configure_logger
+from blocks_genesis._lmt.log_config import configure_logger, stop_background_logging
 from blocks_genesis._lmt.mongo_log_exporter import MongoHandler
 from blocks_genesis._lmt.tracing import configure_tracing
 from blocks_genesis._message.azure.azure_message_client import AzureMessageClient
@@ -109,6 +109,7 @@ async def close_lifespan():
     except RuntimeError:
         pass
     # Shutdown logic
+    stop_background_logging()
     if hasattr(MongoHandler, '_mongo_logger') and MongoHandler._mongo_logger:
         MongoHandler._mongo_logger.stop()
         

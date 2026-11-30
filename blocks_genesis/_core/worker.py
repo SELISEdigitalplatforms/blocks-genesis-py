@@ -17,7 +17,7 @@ from blocks_genesis._message.rabbit_mq.rabbit_message_worker import RabbitMessag
 from blocks_genesis._message.event_registry import EventRegistry
 from blocks_genesis._message.message_configuration import MessageConfiguration
 from blocks_genesis._core.loop_watchdog import start_loop_watchdog, stop_loop_watchdog
-from blocks_genesis._lmt.log_config import configure_logger
+from blocks_genesis._lmt.log_config import configure_logger, stop_background_logging
 from blocks_genesis._lmt.mongo_log_exporter import MongoHandler
 from blocks_genesis._lmt.tracing import configure_tracing
 from blocks_genesis._delegation.endpoint_resolver import get_endpoint_resolver
@@ -131,6 +131,7 @@ class WorkerConsoleApp:
 
         if hasattr(MongoHandler, '_mongo_logger') and MongoHandler._mongo_logger:
             self.logger.info("Stopping Mongo log exporter...")
+            stop_background_logging()
             MongoHandler._mongo_logger.stop()
             self.logger.info("Mongo log exporter stopped.")
 

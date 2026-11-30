@@ -35,11 +35,24 @@ _async_clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, 
 MAX_LOOPS_WITH_ASYNC_CLIENTS = 16
 
 
+_command_listener_lock = threading.Lock()
+_command_listener_registered = False
+
+
+def _register_command_listener_once():
+    """PyMongo keeps listeners process-wide, so a second one would trace every command twice."""
+    global _command_listener_registered
+    with _command_listener_lock:
+        if not _command_listener_registered:
+            register(MongoEventSubscriber())
+            _command_listener_registered = True
+
+
 class MongoDbContextProvider:
     def __init__(self):
         self._logger = _logger
         self._tenants = get_tenant_service()
-        register(MongoEventSubscriber())
+        _register_command_listener_once()
 
     async def _resolve(self, tenant_id: Optional[str]) -> Optional[Tuple[str, str]]:
         """The database name and connection string of the tenant, or None without a tenant id."""

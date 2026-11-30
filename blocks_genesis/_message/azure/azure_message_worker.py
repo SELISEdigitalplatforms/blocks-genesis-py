@@ -165,7 +165,7 @@ class AzureMessageWorker:
         abandoned for a retry.
         """
         message_id = message.message_id
-        self._logger.info("Received message: %s", message_id)
+        self._logger.debug("Received message: %s", message_id)
 
         cancellation_event = asyncio.Event()
         self._active_message_renewals[message_id] = cancellation_event
@@ -274,7 +274,7 @@ class AzureMessageWorker:
                 span.set_attribute("message.type", msg.type)
                 await self._consumer.process_message(msg.type, msg.body)
                 processing_time = (asyncio.get_event_loop().time() - start_time) * 1000
-                self._logger.info(
+                self._logger.debug(
                     "Processed message %s in %.1fms", message_id, processing_time
                 )
 
@@ -282,7 +282,7 @@ class AzureMessageWorker:
                 span.set_status(Status(StatusCode.OK, "Message processed successfully"))
 
                 await receiver.complete_message(message)
-                self._logger.info("Message %s completed", message_id)
+                self._logger.debug("Message %s completed", message_id)
 
                 # Order is fixed: business op -> ACK -> DEL. A grant released before the settle
                 # would leave a redelivery unable to mint a token.
@@ -431,7 +431,7 @@ class AzureMessageWorker:
                 try:
                     await receiver.renew_message_lock(message)
                     renewal_count += 1
-                    self._logger.info(
+                    self._logger.debug(
                         "Renewed lock for message %s (%s)", message_id, renewal_count
                     )
                 except Exception as ex:
@@ -441,11 +441,11 @@ class AzureMessageWorker:
                     cancellation_event.set()
                     
         except asyncio.CancelledError:
-            self._logger.info("Auto-renewal cancelled for %s", message_id)
+            self._logger.debug("Auto-renewal cancelled for %s", message_id)
         except Exception as ex:
             self._logger.error("Auto-renewal error for %s: %s", message_id, ex)
         finally:
-            self._logger.info(
+            self._logger.debug(
                 "Auto-renewal finished for %s after %s renewals",
                 message_id,
                 renewal_count,
