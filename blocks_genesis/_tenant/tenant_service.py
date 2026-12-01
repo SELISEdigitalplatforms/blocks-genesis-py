@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import logging
+import os
 import time
 from typing import Dict, Optional, Tuple
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -15,6 +16,7 @@ _logger = logging.getLogger(__name__)
 
 # The interval blocks-genesis-net uses (Tenants.cs TokenParameterRevalidationInterval).
 TENANT_REVALIDATION_INTERVAL_SECONDS = 60
+TENANT_CACHE_LIFETIME_ENV = "TenantCacheLifetimeSeconds"
 UNKNOWN_TENANT_TTL_SECONDS = 30
 UNKNOWN_TENANT_CACHE_MAX_ENTRIES = 4096
 
@@ -22,6 +24,24 @@ UNKNOWN_TENANT_CACHE_MAX_ENTRIES = 4096
 # ReadTenantFromDb, GetTenantByApplicationDomain): a disabled duplicate of an enabled
 # tenant must never be the record a lookup returns.
 _ENABLED = {"IsDisabled": {"$ne": True}}
+
+
+def _revalidation_interval() -> int:
+    """TenantCacheLifetimeSeconds (the variable genesis-net reads) when it is a positive whole number;
+    otherwise the default. genesis-net's default is 5 minutes; this one stays at 1 minute so a
+    disabled tenant is noticed sooner."""
+    configured = os.environ.get(TENANT_CACHE_LIFETIME_ENV)
+    if configured is None or not configured.strip():
+        return TENANT_REVALIDATION_INTERVAL_SECONDS
+    try:
+        seconds = int(configured.strip())
+    except ValueError:
+        seconds = 0
+    if seconds <= 0:
+        _logger.warning("%s is not a positive whole number of seconds; using %d",
+                        TENANT_CACHE_LIFETIME_ENV, TENANT_REVALIDATION_INTERVAL_SECONDS)
+        return TENANT_REVALIDATION_INTERVAL_SECONDS
+    return seconds
 
 
 def _unknown_key(value: str) -> bytes:
@@ -58,6 +78,8 @@ class TenantService:
     TENANT_CACHE_UPDATE_ACTION_UPSERT = "upsert"
     TENANT_CACHE_UPDATE_ACTION_REMOVE = "remove"
     _clock = staticmethod(time.monotonic)
+    _domain_index: Optional[Dict[str, list]] = None
+    _revalidation_interval = TENANT_REVALIDATION_INTERVAL_SECONDS
 
     def __init__(self):
         self._blocks_secret = get_blocks_secret()
@@ -68,6 +90,7 @@ class TenantService:
         self.client = AsyncIOMotorClient(self._blocks_secret.DatabaseConnectionString)
         self.database = self.client[self._blocks_secret.RootDatabaseName]
 
+        self._revalidation_interval = _revalidation_interval()
         self._tenant_cache: Dict[str, Tenant] = {}
         self._root_tenant_id: Optional[str] = None
         self._tenant_load_in_progress: Dict[str, asyncio.Task] = {}
@@ -206,17 +229,33 @@ class TenantService:
 
     def _match_domain_in_cache(self, normalized: str) -> Optional[Tenant]:
         # A tenant that verified the domain wins over one that only claims it.
-        matches = []
-        for tenant in self._tenant_cache.values():
-            apps = [
-                app for app in (tenant.applications or [])
-                if app.domain and _normalize_domain(app.domain) == normalized
-            ]
-            if apps:
-                matches.append((tenant, any(app.is_domain_verified for app in apps)))
+        matches = [
+            (tenant, verified)
+            for tenant_id, verified in self._domain_matches().get(normalized, ())
+            if (tenant := self._tenant_cache.get(tenant_id)) is not None
+        ]
         if matches:
             return next((t for t, verified in matches if verified), matches[0][0])
         return None
+
+    def _domain_matches(self) -> Dict[str, list]:
+        """Domain -> [(tenant id, verified)] in cache order; built once and rebuilt only when a domain changes."""
+        if self._domain_index is None:
+            index: Dict[str, list] = {}
+            for tenant in self._tenant_cache.values():
+                for domain, verified in self._tenant_domains(tenant).items():
+                    index.setdefault(domain, []).append((tenant.tenant_id, verified))
+            self._domain_index = index
+        return self._domain_index
+
+    @staticmethod
+    def _tenant_domains(tenant: Tenant) -> Dict[str, bool]:
+        domains: Dict[str, bool] = {}
+        for app in tenant.applications or []:
+            if app.domain:
+                key = _normalize_domain(app.domain)
+                domains[key] = domains.get(key, False) or app.is_domain_verified
+        return domains
 
     async def get_db_connection(self, tenant_id: str) -> Tuple[Optional[str], Optional[str]]:
         tenant = await self.get_tenant(tenant_id)
@@ -279,9 +318,12 @@ class TenantService:
 
     def _is_stale(self, tenant_id: str) -> bool:
         loaded = self._tenant_loaded_at.get(tenant_id)
-        return loaded is not None and self._clock() - loaded >= TENANT_REVALIDATION_INTERVAL_SECONDS
+        return loaded is not None and self._clock() - loaded >= self._revalidation_interval
 
     def _cache_tenant(self, tenant: Tenant) -> None:
+        previous = self._tenant_cache.get(tenant.tenant_id)
+        if previous is None or self._tenant_domains(previous) != self._tenant_domains(tenant):
+            self._domain_index = None
         self._tenant_cache[tenant.tenant_id] = tenant
         self._tenant_loaded_at[tenant.tenant_id] = self._clock()
         self._unknown_tenants.pop(_unknown_key(tenant.tenant_id), None)

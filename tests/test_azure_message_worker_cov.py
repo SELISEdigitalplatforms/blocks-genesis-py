@@ -162,7 +162,7 @@ async def test_safe_receiver_wrapper_success():
     w.process_receiver = AsyncMock()
     rec = MagicMock()
     await w.safe_receiver_wrapper(rec, 'q', 2)
-    w.process_receiver.assert_awaited_once_with(rec, max_delivery_count=2)
+    w.process_receiver.assert_awaited_once_with(rec, max_delivery_count=2, entity_name='q')
 
 
 @pytest.mark.asyncio
@@ -181,7 +181,7 @@ async def test_process_receiver_success():
     msg = MagicMock()
     rec = FakeReceiver([msg])
     await w.process_receiver(rec)
-    w.message_handler.assert_awaited_once_with(rec, msg, max_delivery_count=None)
+    w.message_handler.assert_awaited_once_with(rec, msg, max_delivery_count=None, entity_name=None)
 
 
 @pytest.mark.asyncio

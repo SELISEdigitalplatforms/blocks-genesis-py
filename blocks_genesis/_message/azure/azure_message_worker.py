@@ -22,6 +22,7 @@ from blocks_genesis._delegation.token_provider import get_delegated_token_provid
 from blocks_genesis._lmt.redaction import safe_baggage_items
 from blocks_genesis._message.consumer import Consumer
 from blocks_genesis._message.event_message import EventMessage
+from blocks_genesis._message.message_context import MessageContext
 from blocks_genesis._message.message_configuration import MessageConfiguration
 from blocks_genesis._message.security_context_header import (
     INVALID_SECURITY_CONTEXT_DEAD_LETTER_REASON,
@@ -124,22 +125,90 @@ class AzureMessageWorker:
         self, receiver: ServiceBusReceiver, name: str, max_delivery_count: Optional[int] = None
     ):
         try:
-            await self.process_receiver(receiver, max_delivery_count=max_delivery_count)
+            await self.process_receiver(receiver, max_delivery_count=max_delivery_count, entity_name=name)
         except Exception as ex:
             self._logger.error(
                 "Receiver task for %s crashed but will be ignored: %s", name, ex
             )
 
-    async def process_receiver(self, receiver: ServiceBusReceiver, max_delivery_count: Optional[int] = None):
+    async def process_receiver(
+        self, receiver: ServiceBusReceiver, max_delivery_count: Optional[int] = None, entity_name: Optional[str] = None
+    ):
+        config = self._message_config.azure_service_bus_configuration
+        limit = config.max_concurrent_calls
         async with receiver:
-            async for message in receiver:
-                try:
-                    # message_handler settles every message itself, so nothing is settled here.
-                    await self.message_handler(receiver, message, max_delivery_count=max_delivery_count)
-                except Exception as ex:
-                    self._logger.error(
-                        "Error in message_handler, skipping message: %s", ex
+            if limit <= 1:
+                async for message in receiver:
+                    await self._handle_received(
+                        receiver, message, max_delivery_count, entity_name
                     )
+            else:
+                await self._process_concurrently(
+                    receiver, limit, max_delivery_count, entity_name
+                )
+
+    async def _handle_received(
+        self,
+        receiver: ServiceBusReceiver,
+        message: ServiceBusReceivedMessage,
+        max_delivery_count: Optional[int],
+        entity_name: Optional[str],
+    ):
+        try:
+            # message_handler settles every message itself, so nothing is settled here.
+            await self.message_handler(
+                receiver,
+                message,
+                max_delivery_count=max_delivery_count,
+                entity_name=entity_name,
+            )
+        except Exception as ex:
+            self._logger.error(
+                "Error in message_handler, skipping message: %s", ex
+            )
+
+    async def _process_concurrently(
+        self,
+        receiver: ServiceBusReceiver,
+        limit: int,
+        max_delivery_count: Optional[int],
+        entity_name: Optional[str],
+    ):
+        """Handle up to `limit` messages at once. A slot is taken before the next
+        message is pulled, so no message is held received but not started."""
+        slots = asyncio.Semaphore(limit)
+        running: set = set()
+        messages = receiver.__aiter__()
+
+        def finished(task):
+            running.discard(task)
+            slots.release()
+
+        try:
+            while True:
+                await slots.acquire()
+                try:
+                    message = await messages.__anext__()
+                except BaseException:
+                    slots.release()
+                    raise
+                task = asyncio.create_task(
+                    self._handle_received(
+                        receiver, message, max_delivery_count, entity_name
+                    )
+                )
+                running.add(task)
+                task.add_done_callback(finished)
+        except StopAsyncIteration:
+            await asyncio.gather(*running, return_exceptions=True)
+        except asyncio.CancelledError:
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
+            raise
+        except Exception:
+            await asyncio.gather(*running, return_exceptions=True)
+            raise
 
     def decode_app_properties(self, properties):
         if not properties:
@@ -157,6 +226,7 @@ class AzureMessageWorker:
         message: ServiceBusReceivedMessage,
         *,
         max_delivery_count: Optional[int] = None,
+        entity_name: Optional[str] = None,
     ):
         """Handle one message and settle it exactly once.
 
@@ -165,7 +235,7 @@ class AzureMessageWorker:
         abandoned for a retry.
         """
         message_id = message.message_id
-        self._logger.info("Received message: %s", message_id)
+        self._logger.debug("Received message: %s", message_id)
 
         cancellation_event = asyncio.Event()
         self._active_message_renewals[message_id] = cancellation_event
@@ -272,9 +342,10 @@ class AzureMessageWorker:
                 msg = EventMessage(**json.loads(d))
                 span.set_attribute("message.size", len(d.encode("utf-8")))
                 span.set_attribute("message.type", msg.type)
-                await self._consumer.process_message(msg.type, msg.body)
+                with MessageContext.queue_scope(entity_name):
+                    await self._consumer.process_message(msg.type, msg.body)
                 processing_time = (asyncio.get_event_loop().time() - start_time) * 1000
-                self._logger.info(
+                self._logger.debug(
                     "Processed message %s in %.1fms", message_id, processing_time
                 )
 
@@ -282,7 +353,7 @@ class AzureMessageWorker:
                 span.set_status(Status(StatusCode.OK, "Message processed successfully"))
 
                 await receiver.complete_message(message)
-                self._logger.info("Message %s completed", message_id)
+                self._logger.debug("Message %s completed", message_id)
 
                 # Order is fixed: business op -> ACK -> DEL. A grant released before the settle
                 # would leave a redelivery unable to mint a token.
@@ -431,7 +502,7 @@ class AzureMessageWorker:
                 try:
                     await receiver.renew_message_lock(message)
                     renewal_count += 1
-                    self._logger.info(
+                    self._logger.debug(
                         "Renewed lock for message %s (%s)", message_id, renewal_count
                     )
                 except Exception as ex:
@@ -441,11 +512,11 @@ class AzureMessageWorker:
                     cancellation_event.set()
                     
         except asyncio.CancelledError:
-            self._logger.info("Auto-renewal cancelled for %s", message_id)
+            self._logger.debug("Auto-renewal cancelled for %s", message_id)
         except Exception as ex:
             self._logger.error("Auto-renewal error for %s: %s", message_id, ex)
         finally:
-            self._logger.info(
+            self._logger.debug(
                 "Auto-renewal finished for %s after %s renewals",
                 message_id,
                 renewal_count,

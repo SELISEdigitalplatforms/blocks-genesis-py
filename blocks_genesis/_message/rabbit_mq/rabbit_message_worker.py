@@ -18,6 +18,7 @@ from blocks_genesis._delegation.token_provider import get_delegated_token_provid
 from blocks_genesis._lmt.redaction import safe_baggage_items
 from blocks_genesis._message.consumer import Consumer
 from blocks_genesis._message.event_message import EventMessage
+from blocks_genesis._message.message_context import MessageContext
 from blocks_genesis._message.message_configuration import ConsumerSubscription, MessageConfiguration
 from blocks_genesis._message.rabbit_mq.rabbit_mq_service import RabbitMqService
 from blocks_genesis._message.security_context_header import (
@@ -197,7 +198,8 @@ class RabbitMessageWorker:
                     grant_verified = True
                     event = EventMessage(**json.loads(body_str))
                     span.set_attribute("message.type", event.type)
-                    await self._consumer.process_message(event.type, event.body)
+                    with MessageContext.queue_scope(subscription.queue_name):
+                        await self._consumer.process_message(event.type, event.body)
                     span.set_status(StatusCode.OK, "Message processed successfully")
                     logger.info("Message processed successfully.")
                 except Exception as ex:
