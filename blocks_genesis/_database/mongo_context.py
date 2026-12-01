@@ -16,6 +16,10 @@ from blocks_genesis._tenant.tenant_service import get_tenant_service
 
 _logger = logging.getLogger(__name__)
 
+
+class TenantDatabaseMissingError(ValueError):
+    """The tenant has no database name or connection string, so no database can be chosen for it."""
+
 # Keyed by connection AND database name together. Two clusters may each hold a database
 # of the same name, and a key made of the name alone hands one cluster's handle to the
 # other -- a write that lands in the wrong cluster with no error and nothing in the log.
@@ -65,7 +69,7 @@ class MongoDbContextProvider:
         # Only the lookup repeats -- the handle itself is still cached.
         db_name, connection_string = await self._tenants.get_db_connection(tenant_id)
         if not connection_string or not db_name:
-            raise ValueError(f"Missing connection info for tenant {tenant_id}")
+            raise TenantDatabaseMissingError(f"Missing connection info for tenant {tenant_id}")
         return db_name, connection_string
 
     async def get_database(self, tenant_id: Optional[str] = None) -> Optional[Database]:

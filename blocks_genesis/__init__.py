@@ -23,6 +23,7 @@ from blocks_genesis._entities.base_entity import BaseEntity
 from blocks_genesis._lmt.activity import Activity
 from blocks_genesis._message.consumer_message import ConsumerMessage
 from blocks_genesis._message.message_client import MessageClient
+from blocks_genesis._message.message_context import MessageContext
 from blocks_genesis._utilities.crypto_service import CryptoService
 from blocks_genesis._auth.auth import (
     authorize,
@@ -94,6 +95,7 @@ __all__ = [
     "Activity",
     "ConsumerMessage",
     "MessageClient",
+    "MessageContext",
     "CryptoService",
     "AzureServiceBusConfiguration",
     "authorize",

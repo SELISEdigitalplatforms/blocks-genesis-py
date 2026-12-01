@@ -42,7 +42,9 @@ from blocks_genesis._auth.third_party_selector import (
 from blocks_genesis._cache import CacheClient
 from blocks_genesis._cache.cache_provider import CacheProvider
 from blocks_genesis._delegation.context import AuthClaimsContext
+from blocks_genesis._auth.access_stamps import refused_reason
 from blocks_genesis._database.db_context import DbContext
+from blocks_genesis._database.mongo_context import TenantDatabaseMissingError
 from blocks_genesis._lmt.activity import Activity
 from blocks_genesis._core.configuration import is_local_deployment
 from blocks_genesis._middlewares.origin_policy import is_tenant_origin_host
@@ -353,6 +355,13 @@ async def authenticate(
     payload, provider, signing_tenant = await _validate_authenticated_token(
         token, is_third_party, tenant, tenant_id, cache_client, request, tenant_service
     )
+
+    # A session signed out, or access taken away, after this token was issued.
+    if provider is None:
+        refusal = await refused_reason(cache_client, payload)
+        if refusal:
+            security_log(refusal, "Access token refused: its session or the user's access changed after it was issued.")
+            raise HTTPException(status_code=401, detail=refusal)
 
     # 5. Create and store BlocksContext
     if provider is not None:
@@ -1514,8 +1523,9 @@ async def _check_quota(
     """
     Check if user is within rate limit quota for resource.
     
-    Returns False once Usage has reached Limit. Allows the call when no limit is
-    configured for the resource, or when the limit cannot be read.
+    Returns False once Usage has reached Limit, and when the tenant has no database routing
+    (fail closed, as genesis-net does). Allows the call when no limit is configured for the
+    resource, or when the limit cannot be read for any other reason.
     """
     try:
         resource_limit = await _db_call(
@@ -1533,6 +1543,13 @@ async def _check_quota(
             return False
         
         return True
+    except TenantDatabaseMissingError:
+        # Tenant id and resource only: nothing from the exception, so no connection detail can leak.
+        _logger.warning(
+            "Quota check refused for %s: tenant %r has no database routing",
+            resource_name, (context.tenant_id or "")[:64],
+        )
+        return False
     except Exception as e:
         _logger.error(f"Error checking quota for {resource_name}: {e}")
         return True  # Allow on error

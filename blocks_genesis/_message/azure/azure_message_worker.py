@@ -22,6 +22,7 @@ from blocks_genesis._delegation.token_provider import get_delegated_token_provid
 from blocks_genesis._lmt.redaction import safe_baggage_items
 from blocks_genesis._message.consumer import Consumer
 from blocks_genesis._message.event_message import EventMessage
+from blocks_genesis._message.message_context import MessageContext
 from blocks_genesis._message.message_configuration import MessageConfiguration
 from blocks_genesis._message.security_context_header import (
     INVALID_SECURITY_CONTEXT_DEAD_LETTER_REASON,
@@ -124,18 +125,22 @@ class AzureMessageWorker:
         self, receiver: ServiceBusReceiver, name: str, max_delivery_count: Optional[int] = None
     ):
         try:
-            await self.process_receiver(receiver, max_delivery_count=max_delivery_count)
+            await self.process_receiver(receiver, max_delivery_count=max_delivery_count, entity_name=name)
         except Exception as ex:
             self._logger.error(
                 "Receiver task for %s crashed but will be ignored: %s", name, ex
             )
 
-    async def process_receiver(self, receiver: ServiceBusReceiver, max_delivery_count: Optional[int] = None):
+    async def process_receiver(
+        self, receiver: ServiceBusReceiver, max_delivery_count: Optional[int] = None, entity_name: Optional[str] = None
+    ):
         async with receiver:
             async for message in receiver:
                 try:
                     # message_handler settles every message itself, so nothing is settled here.
-                    await self.message_handler(receiver, message, max_delivery_count=max_delivery_count)
+                    await self.message_handler(
+                        receiver, message, max_delivery_count=max_delivery_count, entity_name=entity_name
+                    )
                 except Exception as ex:
                     self._logger.error(
                         "Error in message_handler, skipping message: %s", ex
@@ -157,6 +162,7 @@ class AzureMessageWorker:
         message: ServiceBusReceivedMessage,
         *,
         max_delivery_count: Optional[int] = None,
+        entity_name: Optional[str] = None,
     ):
         """Handle one message and settle it exactly once.
 
@@ -272,7 +278,8 @@ class AzureMessageWorker:
                 msg = EventMessage(**json.loads(d))
                 span.set_attribute("message.size", len(d.encode("utf-8")))
                 span.set_attribute("message.type", msg.type)
-                await self._consumer.process_message(msg.type, msg.body)
+                with MessageContext.queue_scope(entity_name):
+                    await self._consumer.process_message(msg.type, msg.body)
                 processing_time = (asyncio.get_event_loop().time() - start_time) * 1000
                 self._logger.debug(
                     "Processed message %s in %.1fms", message_id, processing_time

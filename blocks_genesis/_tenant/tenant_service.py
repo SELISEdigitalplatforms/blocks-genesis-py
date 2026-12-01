@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import logging
+import os
 import time
 from typing import Dict, Optional, Tuple
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -15,6 +16,7 @@ _logger = logging.getLogger(__name__)
 
 # The interval blocks-genesis-net uses (Tenants.cs TokenParameterRevalidationInterval).
 TENANT_REVALIDATION_INTERVAL_SECONDS = 60
+TENANT_CACHE_LIFETIME_ENV = "TenantCacheLifetimeSeconds"
 UNKNOWN_TENANT_TTL_SECONDS = 30
 UNKNOWN_TENANT_CACHE_MAX_ENTRIES = 4096
 
@@ -22,6 +24,24 @@ UNKNOWN_TENANT_CACHE_MAX_ENTRIES = 4096
 # ReadTenantFromDb, GetTenantByApplicationDomain): a disabled duplicate of an enabled
 # tenant must never be the record a lookup returns.
 _ENABLED = {"IsDisabled": {"$ne": True}}
+
+
+def _revalidation_interval() -> int:
+    """TenantCacheLifetimeSeconds (the variable genesis-net reads) when it is a positive whole number;
+    otherwise the default. genesis-net's default is 5 minutes; this one stays at 1 minute so a
+    disabled tenant is noticed sooner."""
+    configured = os.environ.get(TENANT_CACHE_LIFETIME_ENV)
+    if configured is None or not configured.strip():
+        return TENANT_REVALIDATION_INTERVAL_SECONDS
+    try:
+        seconds = int(configured.strip())
+    except ValueError:
+        seconds = 0
+    if seconds <= 0:
+        _logger.warning("%s is not a positive whole number of seconds; using %d",
+                        TENANT_CACHE_LIFETIME_ENV, TENANT_REVALIDATION_INTERVAL_SECONDS)
+        return TENANT_REVALIDATION_INTERVAL_SECONDS
+    return seconds
 
 
 def _unknown_key(value: str) -> bytes:
@@ -59,6 +79,7 @@ class TenantService:
     TENANT_CACHE_UPDATE_ACTION_REMOVE = "remove"
     _clock = staticmethod(time.monotonic)
     _domain_index: Optional[Dict[str, list]] = None
+    _revalidation_interval = TENANT_REVALIDATION_INTERVAL_SECONDS
 
     def __init__(self):
         self._blocks_secret = get_blocks_secret()
@@ -69,6 +90,7 @@ class TenantService:
         self.client = AsyncIOMotorClient(self._blocks_secret.DatabaseConnectionString)
         self.database = self.client[self._blocks_secret.RootDatabaseName]
 
+        self._revalidation_interval = _revalidation_interval()
         self._tenant_cache: Dict[str, Tenant] = {}
         self._root_tenant_id: Optional[str] = None
         self._tenant_load_in_progress: Dict[str, asyncio.Task] = {}
@@ -296,7 +318,7 @@ class TenantService:
 
     def _is_stale(self, tenant_id: str) -> bool:
         loaded = self._tenant_loaded_at.get(tenant_id)
-        return loaded is not None and self._clock() - loaded >= TENANT_REVALIDATION_INTERVAL_SECONDS
+        return loaded is not None and self._clock() - loaded >= self._revalidation_interval
 
     def _cache_tenant(self, tenant: Tenant) -> None:
         previous = self._tenant_cache.get(tenant.tenant_id)
