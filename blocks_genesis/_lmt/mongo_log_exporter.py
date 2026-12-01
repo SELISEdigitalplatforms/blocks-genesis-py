@@ -164,7 +164,10 @@ class MongoBatchLogger:
                 batch = []
             self._report_dropped()
 
-        # flush remaining logs on shutdown: the batch in hand and everything still queued
+        self._flush_on_stop(batch)
+
+    def _flush_on_stop(self, batch):
+        # the batch in hand and everything still queued
         while True:
             try:
                 batch.append(self.queue.get_nowait())

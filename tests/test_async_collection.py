@@ -68,7 +68,8 @@ async def test_without_an_async_getter_the_synchronous_call_runs_on_a_worker_thr
     count = await auth._db_call(provider, "Permissions", "t1", "count_documents", {})
 
     assert count == 2
-    assert threads and threads[0] != threading.get_ident()
+    assert threads
+    assert threads[0] != threading.get_ident()
 
 
 async def test_without_an_async_getter_a_collection_with_awaited_calls_still_works():

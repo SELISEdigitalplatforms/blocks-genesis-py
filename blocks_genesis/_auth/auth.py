@@ -310,6 +310,69 @@ async def _resolve_signing_tenant(
     return tenant
 
 
+def _third_party_context(
+    request: Request,
+    payload: Dict[str, Any],
+    provider: ThirdPartyJwtProvider,
+    tenant: Any,
+    application_domain: Optional[str],
+) -> Tuple[Dict[str, Any], Any]:
+    # The provider wrote these claims, so none of them may reach a consumer. Strip
+    # them, then rebuild from the tenant record and the provider's own mapping.
+    payload = BlocksContextManager.strip_reserved_claims(payload)
+    # Written by this library from the request, never taken from the provider.
+    payload[BlocksContext.REQUEST_URI_CLAIM] = str(request.url.path)
+    mapped = map_third_party_claims(payload, provider)
+    if mapped is None:
+        raise HTTPException(status_code=401, detail="Token validation failed")
+
+    try:
+        blocks_context = BlocksContextManager.create_third_party_context(
+            tenant_id=tenant.tenant_id,
+            subject=mapped["subject"],
+            organization_id=provider.default_organization_id,
+            roles=mapped["roles"],
+            email=mapped["email"],
+            user_name=mapped["user_name"],
+            display_name=mapped["display_name"],
+            application_domain=application_domain or "",
+            request_uri=str(request.url.path),
+        )
+    except ValueError as err:
+        security_log(
+            "third_party_subject_missing",
+            "The UserId mapping resolved to nothing. Unlike genesis-net, which lets a "
+            "bare \"_external\" principal through, this refuses the token.",
+            err,
+            detail={"key": provider.key, "mapping": provider.claims_mapping.user_id},
+            is_warning=True,
+        )
+        raise HTTPException(status_code=401, detail="Token validation failed") from err
+
+    security_log(
+        "third_party_context_created",
+        "Token mapped to a Blocks context; the request is authenticated.",
+        detail={
+            "tenantId": blocks_context.tenant_id,
+            "key": provider.key,
+            "userId": blocks_context.user_id,
+            "organizationId": blocks_context.organization_id,
+            "roles": blocks_context.roles,
+            "emailResolved": bool(mapped["email"]),
+            "userNameResolved": bool(mapped["user_name"]),
+            "displayNameResolved": bool(mapped["display_name"]),
+        },
+    )
+    return payload, blocks_context
+
+
+async def _refuse_if_access_changed(cache_client: Optional[CacheClient], payload: Dict[str, Any]) -> None:
+    refusal = await refused_reason(cache_client, payload)
+    if refusal:
+        security_log(refusal, "Access token refused: its session or the user's access changed after it was issued.")
+        raise HTTPException(status_code=401, detail=refusal)
+
+
 async def authenticate(
     request: Request,
     tenant_service: TenantService,
@@ -358,59 +421,11 @@ async def authenticate(
 
     # A session signed out, or access taken away, after this token was issued.
     if provider is None:
-        refusal = await refused_reason(cache_client, payload)
-        if refusal:
-            security_log(refusal, "Access token refused: its session or the user's access changed after it was issued.")
-            raise HTTPException(status_code=401, detail=refusal)
+        await _refuse_if_access_changed(cache_client, payload)
 
     # 5. Create and store BlocksContext
     if provider is not None:
-        # The provider wrote these claims, so none of them may reach a consumer. Strip
-        # them, then rebuild from the tenant record and the provider's own mapping.
-        payload = BlocksContextManager.strip_reserved_claims(payload)
-        # Written by this library from the request, never taken from the provider.
-        payload[BlocksContext.REQUEST_URI_CLAIM] = str(request.url.path)
-        mapped = map_third_party_claims(payload, provider)
-        if mapped is None:
-            raise HTTPException(status_code=401, detail="Token validation failed")
-
-        try:
-            blocks_context = BlocksContextManager.create_third_party_context(
-                tenant_id=tenant.tenant_id,
-                subject=mapped["subject"],
-                organization_id=provider.default_organization_id,
-                roles=mapped["roles"],
-                email=mapped["email"],
-                user_name=mapped["user_name"],
-                display_name=mapped["display_name"],
-                application_domain=application_domain or "",
-                request_uri=str(request.url.path),
-            )
-        except ValueError as err:
-            security_log(
-                "third_party_subject_missing",
-                "The UserId mapping resolved to nothing. Unlike genesis-net, which lets a "
-                "bare \"_external\" principal through, this refuses the token.",
-                err,
-                detail={"key": provider.key, "mapping": provider.claims_mapping.user_id},
-                is_warning=True,
-            )
-            raise HTTPException(status_code=401, detail="Token validation failed") from err
-
-        security_log(
-            "third_party_context_created",
-            "Token mapped to a Blocks context; the request is authenticated.",
-            detail={
-                "tenantId": blocks_context.tenant_id,
-                "key": provider.key,
-                "userId": blocks_context.user_id,
-                "organizationId": blocks_context.organization_id,
-                "roles": blocks_context.roles,
-                "emailResolved": bool(mapped["email"]),
-                "userNameResolved": bool(mapped["user_name"]),
-                "displayNameResolved": bool(mapped["display_name"]),
-            },
-        )
+        payload, blocks_context = _third_party_context(request, payload, provider, tenant, application_domain)
     else:
         original_tenant_id = _bind_token_tenant(payload, tenant, signing_tenant)
         blocks_context = BlocksContextManager.create_from_jwt_claims(

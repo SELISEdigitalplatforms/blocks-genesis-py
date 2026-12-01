@@ -76,9 +76,10 @@ async def test_a_cached_certificate_is_still_checked_against_its_dates(signer):
     with patch.object(auth, "get_tenant_cert", new=AsyncMock(return_value=signer.pfx)):
         await auth.validate_jwt_token(token, _tenant(), MagicMock(), _request())
 
+        args = (token, _tenant(), MagicMock(), _request())
         with patch.object(auth, "certificate_validity_error", return_value="expired"):
             with pytest.raises(HTTPException) as refused:
-                await auth.validate_jwt_token(token, _tenant(), MagicMock(), _request())
+                await auth.validate_jwt_token(*args)
 
     assert refused.value.status_code == 500
 

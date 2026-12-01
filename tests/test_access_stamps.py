@@ -158,10 +158,13 @@ async def test_authenticate_answers_401_for_a_signed_out_session(extract, valida
     validate.return_value = payload
     cache = _Cache({revoked_session_key("s1"): "1"})
 
-    with pytest.raises(HTTPException) as refused:
-        await auth.authenticate(MagicMock(), tenant_service, cache_client=cache)
+    request = MagicMock()
 
-    assert refused.value.status_code == 401 and refused.value.detail == SESSION_REVOKED
+    with pytest.raises(HTTPException) as refused:
+        await auth.authenticate(request, tenant_service, cache_client=cache)
+
+    assert refused.value.status_code == 401
+    assert refused.value.detail == SESSION_REVOKED
     manager.set_context.assert_not_called()
 
 
@@ -180,10 +183,13 @@ async def test_authenticate_answers_401_when_access_changed_after_the_token(extr
     validate.return_value = payload
     cache = _Cache({user_access_key("t1", "u1"): str(ISSUED + 10)})
 
-    with pytest.raises(HTTPException) as refused:
-        await auth.authenticate(MagicMock(), tenant_service, cache_client=cache)
+    request = MagicMock()
 
-    assert refused.value.status_code == 401 and refused.value.detail == ACCESS_CHANGED
+    with pytest.raises(HTTPException) as refused:
+        await auth.authenticate(request, tenant_service, cache_client=cache)
+
+    assert refused.value.status_code == 401
+    assert refused.value.detail == ACCESS_CHANGED
 
 
 @pytest.mark.asyncio

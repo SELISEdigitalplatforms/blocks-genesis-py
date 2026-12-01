@@ -126,11 +126,12 @@ def test_the_traceback_is_formatted_on_the_background_thread(background):
         logger.exception("failed")
     handler.stop()
 
-    assert formatted_on and formatted_on[0] != threading.get_ident()
+    assert formatted_on
+    assert formatted_on[0] != threading.get_ident()
     assert "ValueError: boom" in sink.getvalue()
 
 
-def test_the_exception_text_for_mongo_is_built_on_the_background_thread(background):
+def test_the_exception_text_for_mongo_is_built_on_the_background_thread(background, monkeypatch):
     built_on = []
     batch = MongoBatchLogger.__new__(MongoBatchLogger)
     batch.queue = Queue()
@@ -144,19 +145,15 @@ def test_the_exception_text_for_mongo_is_built_on_the_background_thread(backgrou
         original(batch, record)
 
     batch.enqueue = enqueue
-    previous = MongoHandler._mongo_logger
-    MongoHandler._mongo_logger = batch
+    monkeypatch.setattr(MongoHandler, "_mongo_logger", batch)
+    handler = background(MongoHandler())
+    handler.addFilter(TraceContextFilter())
+    logger = _logger("bg.mongo", handler)
     try:
-        handler = background(MongoHandler())
-        handler.addFilter(TraceContextFilter())
-        logger = _logger("bg.mongo", handler)
-        try:
-            raise RuntimeError("worker crashed")
-        except RuntimeError:
-            logger.exception("failed")
-        handler.stop()
-    finally:
-        MongoHandler._mongo_logger = previous
+        raise RuntimeError("worker crashed")
+    except RuntimeError:
+        logger.exception("failed")
+    handler.stop()
 
     document = batch.queue.get_nowait()
     assert built_on[0] != threading.get_ident()
@@ -245,18 +242,14 @@ def test_a_record_that_fails_to_write_does_not_stop_the_next_ones(background, ca
     assert "could not be written" in capsys.readouterr().err
 
 
-def test_a_message_that_cannot_be_formatted_does_not_break_logging(background):
+def test_a_message_that_cannot_be_formatted_does_not_break_logging(background, monkeypatch):
     recorder = Recorder()
     handler = background(recorder)
     logger = _logger("bg.badformat", handler)
-    previous = logging.raiseExceptions
-    logging.raiseExceptions = False
-    try:
-        logger.info("needs %s and %s", "one")
-        logger.info("fine")
-        handler.stop()
-    finally:
-        logging.raiseExceptions = previous
+    monkeypatch.setattr(logging, "raiseExceptions", False)
+    logger.info("needs %s and %s", "one")
+    logger.info("fine")
+    handler.stop()
 
     assert [record.getMessage() for _, record in recorder.seen] == ["fine"]
 
@@ -313,12 +306,11 @@ def test_stop_does_not_hang_on_a_blocked_target(background, monkeypatch):
     assert elapsed < 2.0
 
 
-def test_configure_logger_installs_two_background_handlers_and_can_run_twice():
+def test_configure_logger_installs_two_background_handlers_and_can_run_twice(monkeypatch):
     root = logging.getLogger()
     saved, level = root.handlers[:], root.level
     threads_before = threading.active_count()
-    previous = MongoHandler._mongo_logger
-    MongoHandler._mongo_logger = MagicMock()
+    monkeypatch.setattr(MongoHandler, "_mongo_logger", MagicMock())
     try:
         log_config.configure_logger()
         log_config.configure_logger()
@@ -333,19 +325,17 @@ def test_configure_logger_installs_two_background_handlers_and_can_run_twice():
         log_config.stop_background_logging()
         root.handlers[:] = saved
         root.setLevel(level)
-        MongoHandler._mongo_logger = previous
 
 
-def test_a_logged_line_reaches_the_console_and_mongo_through_configure_logger(capfd):
+def test_a_logged_line_reaches_the_console_and_mongo_through_configure_logger(capfd, monkeypatch):
     root = logging.getLogger()
     saved, level = root.handlers[:], root.level
-    previous = MongoHandler._mongo_logger
     batch = MongoBatchLogger.__new__(MongoBatchLogger)
     batch.queue = Queue()
     batch._dropped = 0
     batch._dropped_lock = threading.Lock()
     batch._service_name = "svc"
-    MongoHandler._mongo_logger = batch
+    monkeypatch.setattr(MongoHandler, "_mongo_logger", batch)
     try:
         log_config.configure_logger()
         logging.getLogger("bg.end_to_end").info("token %s", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig")
@@ -357,7 +347,6 @@ def test_a_logged_line_reaches_the_console_and_mongo_through_configure_logger(ca
     finally:
         root.handlers[:] = saved
         root.setLevel(level)
-        MongoHandler._mongo_logger = previous
 
     console = capfd.readouterr().err
     assert "bg.end_to_end" not in console

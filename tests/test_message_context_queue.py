@@ -23,12 +23,16 @@ def test_there_is_no_queue_outside_a_consumer():
     assert MessageContext.queue() is None
 
 
+def _fail_inside_a_scope():
+    with MessageContext.queue_scope("inner"):
+        assert MessageContext.queue() == "inner"
+        raise RuntimeError
+
+
 def test_the_scope_sets_the_queue_and_restores_it_afterwards_even_after_an_error():
     with MessageContext.queue_scope("outer"):
         with pytest.raises(RuntimeError):
-            with MessageContext.queue_scope("inner"):
-                assert MessageContext.queue() == "inner"
-                raise RuntimeError
+            _fail_inside_a_scope()
         assert MessageContext.queue() == "outer"
     assert MessageContext.queue() is None
 

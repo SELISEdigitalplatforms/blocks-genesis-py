@@ -50,6 +50,37 @@ def _issued_at(claims: Dict[str, Any]) -> Optional[int]:
         return None
 
 
+def _stamp_keys(claims: Dict[str, Any], issued_at: Optional[int]) -> List[str]:
+    if issued_at is None:
+        return []
+    session_id = claims.get(BlocksContext.SESSION_ID_CLAIM)
+    tenant_id = claims.get(BlocksContext.TENANT_ID_CLAIM)
+    user_id = claims.get(BlocksContext.USER_ID_CLAIM)
+    organization_id = claims.get(BlocksContext.ORGANIZATION_ID_CLAIM)
+
+    keys: List[str] = []
+    if _present(tenant_id) and _present(user_id):
+        keys.append(user_access_key(tenant_id, user_id))
+    if _present(tenant_id) and _present(organization_id) and organization_id != _DEFAULT_ORGANIZATION_ID:
+        keys.append(organization_disabled_key(tenant_id, organization_id))
+    if _present(session_id):
+        keys.append(organization_switched_key(session_id))
+    return keys
+
+
+def _stamped_after(values: List[Any], issued_at: Optional[int]) -> bool:
+    for value in values:
+        text = _text(value)
+        if text is None:
+            continue
+        try:
+            if int(text.strip()) > issued_at:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 async def refused_reason(cache_client: Any, claims: Dict[str, Any]) -> Optional[str]:
     """Why a validated access token must be refused, or None.
 
@@ -65,22 +96,10 @@ async def refused_reason(cache_client: Any, claims: Dict[str, Any]) -> Optional[
         return None
 
     session_id = claims.get(BlocksContext.SESSION_ID_CLAIM)
-    tenant_id = claims.get(BlocksContext.TENANT_ID_CLAIM)
-    user_id = claims.get(BlocksContext.USER_ID_CLAIM)
-    organization_id = claims.get(BlocksContext.ORGANIZATION_ID_CLAIM)
     issued_at = _issued_at(claims)
 
     revoked_key = revoked_session_key(session_id) if _present(session_id) else None
-    stamp_keys: List[str] = []
-    if issued_at is not None:
-        if _present(tenant_id) and _present(user_id):
-            stamp_keys.append(user_access_key(tenant_id, user_id))
-        if _present(tenant_id) and _present(organization_id) and organization_id != _DEFAULT_ORGANIZATION_ID:
-            stamp_keys.append(organization_disabled_key(tenant_id, organization_id))
-        if _present(session_id):
-            stamp_keys.append(organization_switched_key(session_id))
-
-    keys = ([revoked_key] if revoked_key else []) + stamp_keys
+    keys = ([revoked_key] if revoked_key else []) + _stamp_keys(claims, issued_at)
     if not keys:
         return None
 
@@ -93,13 +112,4 @@ async def refused_reason(cache_client: Any, claims: Dict[str, Any]) -> Optional[
     if revoked_key and values[0] is not None:
         return SESSION_REVOKED
 
-    for value in values[1 if revoked_key else 0:]:
-        text = _text(value)
-        if text is None:
-            continue
-        try:
-            if int(text.strip()) > issued_at:
-                return ACCESS_CHANGED
-        except ValueError:
-            continue
-    return None
+    return ACCESS_CHANGED if _stamped_after(values[1 if revoked_key else 0:], issued_at) else None

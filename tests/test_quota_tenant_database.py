@@ -89,8 +89,10 @@ async def test_the_refusal_names_the_tenant_and_resource_only(caplog):
     text = " ".join(record.getMessage() for record in caplog.records) + " ".join(
         str(record.exc_info) for record in caplog.records
     )
-    assert "t1" in text and "res" in text
-    assert "supersecret" not in text and "Missing connection info" not in text
+    assert "t1" in text
+    assert "res" in text
+    assert "supersecret" not in text
+    assert "Missing connection info" not in text
 
 
 @pytest.mark.asyncio

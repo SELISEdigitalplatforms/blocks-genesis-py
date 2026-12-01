@@ -163,8 +163,10 @@ async def test_handlers_in_flight_finish_when_the_receiver_fails():
 
     state = _tracked_handler(worker, hold)
 
+    receiver = _Receiver(range(10), fail_after=2)
+
     with pytest.raises(ConnectionError):
-        await worker.process_receiver(_Receiver(range(10), fail_after=2))
+        await worker.process_receiver(receiver)
 
     assert sorted(state["done"]) == [0, 1]
 
