@@ -134,17 +134,81 @@ class AzureMessageWorker:
     async def process_receiver(
         self, receiver: ServiceBusReceiver, max_delivery_count: Optional[int] = None, entity_name: Optional[str] = None
     ):
+        config = self._message_config.azure_service_bus_configuration
+        limit = config.max_concurrent_calls
         async with receiver:
-            async for message in receiver:
+            if limit <= 1:
+                async for message in receiver:
+                    await self._handle_received(
+                        receiver, message, max_delivery_count, entity_name
+                    )
+            else:
+                await self._process_concurrently(
+                    receiver, limit, max_delivery_count, entity_name
+                )
+
+    async def _handle_received(
+        self,
+        receiver: ServiceBusReceiver,
+        message: ServiceBusReceivedMessage,
+        max_delivery_count: Optional[int],
+        entity_name: Optional[str],
+    ):
+        try:
+            # message_handler settles every message itself, so nothing is settled here.
+            await self.message_handler(
+                receiver,
+                message,
+                max_delivery_count=max_delivery_count,
+                entity_name=entity_name,
+            )
+        except Exception as ex:
+            self._logger.error(
+                "Error in message_handler, skipping message: %s", ex
+            )
+
+    async def _process_concurrently(
+        self,
+        receiver: ServiceBusReceiver,
+        limit: int,
+        max_delivery_count: Optional[int],
+        entity_name: Optional[str],
+    ):
+        """Handle up to `limit` messages at once. A slot is taken before the next
+        message is pulled, so no message is held received but not started."""
+        slots = asyncio.Semaphore(limit)
+        running: set = set()
+        messages = receiver.__aiter__()
+
+        def finished(task):
+            running.discard(task)
+            slots.release()
+
+        try:
+            while True:
+                await slots.acquire()
                 try:
-                    # message_handler settles every message itself, so nothing is settled here.
-                    await self.message_handler(
-                        receiver, message, max_delivery_count=max_delivery_count, entity_name=entity_name
+                    message = await messages.__anext__()
+                except BaseException:
+                    slots.release()
+                    raise
+                task = asyncio.create_task(
+                    self._handle_received(
+                        receiver, message, max_delivery_count, entity_name
                     )
-                except Exception as ex:
-                    self._logger.error(
-                        "Error in message_handler, skipping message: %s", ex
-                    )
+                )
+                running.add(task)
+                task.add_done_callback(finished)
+        except StopAsyncIteration:
+            await asyncio.gather(*running, return_exceptions=True)
+        except asyncio.CancelledError:
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
+            raise
+        except Exception:
+            await asyncio.gather(*running, return_exceptions=True)
+            raise
 
     def decode_app_properties(self, properties):
         if not properties:
