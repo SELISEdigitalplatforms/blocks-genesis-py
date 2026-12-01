@@ -19,7 +19,7 @@ class AzureServiceBusConfiguration(BaseModel):
 
     topic_subscription_max_delivery_count: int = 2
     topic_subscription_default_message_time_to_live: timedelta = timedelta(days=7)
-    max_concurrent_calls: int = 5
+    max_concurrent_calls: int = Field(default=1, ge=1)
     max_message_processing_time_in_minutes: int = 300
     message_lock_renewal_interval_seconds: int = 270
 

@@ -37,8 +37,10 @@ def empty_certificate_cache():
     from blocks_genesis._auth import auth
 
     auth._certificate_cache.clear()
+    auth._parsed_certificates.clear()
     yield
     auth._certificate_cache.clear()
+    auth._parsed_certificates.clear()
 
 
 @pytest.fixture(autouse=True)

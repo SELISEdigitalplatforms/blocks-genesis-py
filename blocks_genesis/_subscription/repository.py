@@ -1,10 +1,13 @@
 """Reads the subscription read models: SubscriptionUsageCurrent (a balance per meter) and
 SubscriptionEntitlementsCurrent (what the plan behind those balances grants).
 
-The collections are synchronous PyMongo, so each read, cursor walk included, runs on a
-worker thread. On the event loop it would stall every request while the database answers.
+Each read is awaited on the provider's async collection. A provider without one hands
+out synchronous PyMongo collections, and then the read, cursor walk included, runs on a
+worker thread. On the event loop either would stall every request while the database
+answers.
 """
 import asyncio
+import inspect
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
@@ -43,9 +46,15 @@ def _live_status(now: datetime) -> Dict[str, Any]:
     ]}
 
 
-async def _collection(name: str, tenant_id: str):
+async def _read_all(name: str, tenant_id: str, cursor_of) -> List[Dict[str, Any]]:
+    """Every row of the cursor cursor_of builds, read off the event loop."""
     provider = DbContext.get_provider()
-    return await provider.get_collection(name, tenant_id)
+    async_getter = getattr(type(provider), "get_async_collection", None)
+    if inspect.iscoroutinefunction(async_getter):
+        collection = await provider.get_async_collection(name, tenant_id)
+        return await cursor_of(collection).to_list(None)
+    collection = await provider.get_collection(name, tenant_id)
+    return await asyncio.to_thread(lambda: list(cursor_of(collection)))
 
 
 async def get_current_usage_docs(
@@ -62,7 +71,6 @@ async def get_current_usage_docs(
     third shape the same idea can take. Matching only one of them returns nothing at all,
     which reads as "no live subscription" and refuses the whole organization.
     """
-    collection = await _collection(_USAGE_CURRENT, tenant_id)
     now = datetime.now(timezone.utc)
     query = {
         "TenantId": tenant_id,
@@ -72,7 +80,9 @@ async def get_current_usage_docs(
         "PeriodStartUtc": {"$lte": now},
         "PeriodEndUtc": {"$gt": now},
     }
-    return await asyncio.to_thread(lambda: list(collection.find(query, sort=_NEWEST_FIRST)))
+    return await _read_all(
+        _USAGE_CURRENT, tenant_id, lambda c: c.find(query, sort=_NEWEST_FIRST)
+    )
 
 
 async def get_scoped_usage_docs(
@@ -91,7 +101,6 @@ async def get_scoped_usage_docs(
     stores an empty string, older rows predate the field entirely, and null is the third
     shape the same idea can take.
     """
-    collection = await _collection(_USAGE_CURRENT, tenant_id)
     now = datetime.now(timezone.utc)
     owners: List[Any] = [None, ""] if include_organization else []
     owners.extend(u for u in user_ids if u)
@@ -105,7 +114,9 @@ async def get_scoped_usage_docs(
         "PeriodStartUtc": {"$lte": now},
         "PeriodEndUtc": {"$gt": now},
     }
-    return await asyncio.to_thread(lambda: list(collection.find(query, sort=_NEWEST_FIRST)))
+    return await _read_all(
+        _USAGE_CURRENT, tenant_id, lambda c: c.find(query, sort=_NEWEST_FIRST)
+    )
 
 
 async def get_current_entitlement_docs(
@@ -117,12 +128,13 @@ async def get_current_entitlement_docs(
     the caller picks whose row it wants. An organization normally has a single live row,
     but a plan change publishes the new one before the old is retired.
     """
-    collection = await _collection(_ENTITLEMENTS_CURRENT, tenant_id)
     query = {
         "TenantId": tenant_id,
         "OrganizationId": organization_id,
         **_live_status(datetime.now(timezone.utc)),
     }
-    return await asyncio.to_thread(
-        lambda: list(collection.find(query).sort("SubscriptionVersion", -1))
+    return await _read_all(
+        _ENTITLEMENTS_CURRENT,
+        tenant_id,
+        lambda c: c.find(query).sort("SubscriptionVersion", -1),
     )
