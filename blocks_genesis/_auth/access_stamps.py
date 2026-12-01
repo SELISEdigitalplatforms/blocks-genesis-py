@@ -112,4 +112,7 @@ async def refused_reason(cache_client: Any, claims: Dict[str, Any]) -> Optional[
     if revoked_key and values[0] is not None:
         return SESSION_REVOKED
 
-    return ACCESS_CHANGED if _stamped_after(values[1 if revoked_key else 0:], issued_at) else None
+    first_stamp = 1 if revoked_key else 0
+    if _stamped_after(values[first_stamp:], issued_at):
+        return ACCESS_CHANGED
+    return None
