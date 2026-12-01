@@ -6,3 +6,8 @@ useDefault = true
 description = "Fake HS256 token (sub: sentinel, signature: sentinel) in tests/test_telemetry_redaction.py"
 regexTarget = "match"
 regexes = ['''eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiJzZW50aW5lbCJ9\.c2VudGluZWw''']
+
+[[allowlists]]
+description = "Fake HS256 token (sub: x, signature: ln) in tests/test_redaction_cost.py"
+regexTarget = "match"
+regexes = ['''eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiJ4In0\.c2ln''']

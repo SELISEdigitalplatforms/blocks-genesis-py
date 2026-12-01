@@ -7,7 +7,7 @@ from typing import Any, Dict, Type, Union
 from blocks_genesis._cache.cache_provider import CacheProvider
 from blocks_genesis._cache.redis_client import RedisClient
 from blocks_genesis._core.secret_loader import SecretLoader, get_blocks_secret
-from blocks_genesis._database.db_context import DbContext
+from blocks_genesis._database.db_context import DbContext, close_async_database_clients
 from blocks_genesis._database.mongo_context import MongoDbContextProvider
 from blocks_genesis._message.azure.azure_message_client import AzureMessageClient
 from blocks_genesis._message.azure.azure_message_worker import AzureMessageWorker
@@ -16,7 +16,8 @@ from blocks_genesis._message.rabbit_mq.rabbit_message_client import RabbitMessag
 from blocks_genesis._message.rabbit_mq.rabbit_message_worker import RabbitMessageWorker
 from blocks_genesis._message.event_registry import EventRegistry
 from blocks_genesis._message.message_configuration import MessageConfiguration
-from blocks_genesis._lmt.log_config import configure_logger
+from blocks_genesis._core.loop_watchdog import start_loop_watchdog, stop_loop_watchdog
+from blocks_genesis._lmt.log_config import configure_logger, stop_background_logging
 from blocks_genesis._lmt.mongo_log_exporter import MongoHandler
 from blocks_genesis._lmt.tracing import configure_tracing
 from blocks_genesis._delegation.endpoint_resolver import get_endpoint_resolver
@@ -60,6 +61,7 @@ class WorkerConsoleApp:
             self.logger.info("Secrets loaded successfully")
             
             configure_logger()
+            start_loop_watchdog()
             self.logger.info("Logger configured")
 
             configure_tracing()
@@ -124,8 +126,12 @@ class WorkerConsoleApp:
             await self.message_worker.stop()
             self.logger.info("Message Worker stopped.")
 
+        stop_loop_watchdog()
+        await close_async_database_clients()
+
         if hasattr(MongoHandler, '_mongo_logger') and MongoHandler._mongo_logger:
             self.logger.info("Stopping Mongo log exporter...")
+            stop_background_logging()
             MongoHandler._mongo_logger.stop()
             self.logger.info("Mongo log exporter stopped.")
 

@@ -35,6 +35,7 @@ def test_configure_logger():
             log_config.configure_logger()
             assert len(root.handlers) == 2
     finally:
+        log_config.stop_background_logging()
         root.handlers[:] = saved; root.setLevel(lvl)
 
 

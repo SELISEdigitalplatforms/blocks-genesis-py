@@ -30,6 +30,7 @@ def _trace_collection(tenant_id) -> str:
 
 class MongoDBTraceExporter(SpanExporter):
     _last_queue_full_log = float("-inf")
+    _dropped_spans = 0
 
     def __init__(self, flush_interval: float = 3.0, batch_size: int = 1000, queue_size: int = 10000):
         self._blocks_secret = get_blocks_secret()
@@ -58,7 +59,7 @@ class MongoDBTraceExporter(SpanExporter):
     def export(self, spans):
         try:
             self._ensure_worker()
-            for span in spans:
+            for index, span in enumerate(spans):
                 baggage_items = self._extract_baggage_from_span(span)
                 tenant_id = _trace_collection(baggage_items.get("TenantId"))
 
@@ -66,10 +67,12 @@ class MongoDBTraceExporter(SpanExporter):
                 self._queue.put_nowait((tenant_id, doc))
             return SpanExportResult.SUCCESS
         except Full:
+            self._dropped_spans += len(spans) - index
             now = time.monotonic()
             if now - self._last_queue_full_log >= _QUEUE_FULL_LOG_INTERVAL_SECONDS:
                 self._last_queue_full_log = now
-                _logger.warning("Trace export queue is full; spans are being dropped")
+                dropped, self._dropped_spans = self._dropped_spans, 0
+                _logger.warning("Trace export queue is full; %d spans dropped since the last report", dropped)
             return SpanExportResult.FAILURE
         except Exception as ex:
             _logger.warning("Trace export failed (%s)", type(ex).__name__)

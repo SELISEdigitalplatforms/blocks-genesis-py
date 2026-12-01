@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import json
 import logging
 import asyncio
@@ -41,7 +42,9 @@ from blocks_genesis._auth.third_party_selector import (
 from blocks_genesis._cache import CacheClient
 from blocks_genesis._cache.cache_provider import CacheProvider
 from blocks_genesis._delegation.context import AuthClaimsContext
+from blocks_genesis._auth.access_stamps import refused_reason
 from blocks_genesis._database.db_context import DbContext
+from blocks_genesis._database.mongo_context import TenantDatabaseMissingError
 from blocks_genesis._lmt.activity import Activity
 from blocks_genesis._core.configuration import is_local_deployment
 from blocks_genesis._middlewares.origin_policy import is_tenant_origin_host
@@ -307,6 +310,69 @@ async def _resolve_signing_tenant(
     return tenant
 
 
+def _third_party_context(
+    request: Request,
+    payload: Dict[str, Any],
+    provider: ThirdPartyJwtProvider,
+    tenant: Any,
+    application_domain: Optional[str],
+) -> Tuple[Dict[str, Any], Any]:
+    # The provider wrote these claims, so none of them may reach a consumer. Strip
+    # them, then rebuild from the tenant record and the provider's own mapping.
+    payload = BlocksContextManager.strip_reserved_claims(payload)
+    # Written by this library from the request, never taken from the provider.
+    payload[BlocksContext.REQUEST_URI_CLAIM] = str(request.url.path)
+    mapped = map_third_party_claims(payload, provider)
+    if mapped is None:
+        raise HTTPException(status_code=401, detail="Token validation failed")
+
+    try:
+        blocks_context = BlocksContextManager.create_third_party_context(
+            tenant_id=tenant.tenant_id,
+            subject=mapped["subject"],
+            organization_id=provider.default_organization_id,
+            roles=mapped["roles"],
+            email=mapped["email"],
+            user_name=mapped["user_name"],
+            display_name=mapped["display_name"],
+            application_domain=application_domain or "",
+            request_uri=str(request.url.path),
+        )
+    except ValueError as err:
+        security_log(
+            "third_party_subject_missing",
+            "The UserId mapping resolved to nothing. Unlike genesis-net, which lets a "
+            "bare \"_external\" principal through, this refuses the token.",
+            err,
+            detail={"key": provider.key, "mapping": provider.claims_mapping.user_id},
+            is_warning=True,
+        )
+        raise HTTPException(status_code=401, detail="Token validation failed") from err
+
+    security_log(
+        "third_party_context_created",
+        "Token mapped to a Blocks context; the request is authenticated.",
+        detail={
+            "tenantId": blocks_context.tenant_id,
+            "key": provider.key,
+            "userId": blocks_context.user_id,
+            "organizationId": blocks_context.organization_id,
+            "roles": blocks_context.roles,
+            "emailResolved": bool(mapped["email"]),
+            "userNameResolved": bool(mapped["user_name"]),
+            "displayNameResolved": bool(mapped["display_name"]),
+        },
+    )
+    return payload, blocks_context
+
+
+async def _refuse_if_access_changed(cache_client: Optional[CacheClient], payload: Dict[str, Any]) -> None:
+    refusal = await refused_reason(cache_client, payload)
+    if refusal:
+        security_log(refusal, "Access token refused: its session or the user's access changed after it was issued.")
+        raise HTTPException(status_code=401, detail=refusal)
+
+
 async def authenticate(
     request: Request,
     tenant_service: TenantService,
@@ -353,54 +419,13 @@ async def authenticate(
         token, is_third_party, tenant, tenant_id, cache_client, request, tenant_service
     )
 
+    # A session signed out, or access taken away, after this token was issued.
+    if provider is None:
+        await _refuse_if_access_changed(cache_client, payload)
+
     # 5. Create and store BlocksContext
     if provider is not None:
-        # The provider wrote these claims, so none of them may reach a consumer. Strip
-        # them, then rebuild from the tenant record and the provider's own mapping.
-        payload = BlocksContextManager.strip_reserved_claims(payload)
-        # Written by this library from the request, never taken from the provider.
-        payload[BlocksContext.REQUEST_URI_CLAIM] = str(request.url.path)
-        mapped = map_third_party_claims(payload, provider)
-        if mapped is None:
-            raise HTTPException(status_code=401, detail="Token validation failed")
-
-        try:
-            blocks_context = BlocksContextManager.create_third_party_context(
-                tenant_id=tenant.tenant_id,
-                subject=mapped["subject"],
-                organization_id=provider.default_organization_id,
-                roles=mapped["roles"],
-                email=mapped["email"],
-                user_name=mapped["user_name"],
-                display_name=mapped["display_name"],
-                application_domain=application_domain or "",
-                request_uri=str(request.url.path),
-            )
-        except ValueError as err:
-            security_log(
-                "third_party_subject_missing",
-                "The UserId mapping resolved to nothing. Unlike genesis-net, which lets a "
-                "bare \"_external\" principal through, this refuses the token.",
-                err,
-                detail={"key": provider.key, "mapping": provider.claims_mapping.user_id},
-                is_warning=True,
-            )
-            raise HTTPException(status_code=401, detail="Token validation failed") from err
-
-        security_log(
-            "third_party_context_created",
-            "Token mapped to a Blocks context; the request is authenticated.",
-            detail={
-                "tenantId": blocks_context.tenant_id,
-                "key": provider.key,
-                "userId": blocks_context.user_id,
-                "organizationId": blocks_context.organization_id,
-                "roles": blocks_context.roles,
-                "emailResolved": bool(mapped["email"]),
-                "userNameResolved": bool(mapped["user_name"]),
-                "displayNameResolved": bool(mapped["display_name"]),
-            },
-        )
+        payload, blocks_context = _third_party_context(request, payload, provider, tenant, application_domain)
     else:
         original_tenant_id = _bind_token_tenant(payload, tenant, signing_tenant)
         blocks_context = BlocksContextManager.create_from_jwt_claims(
@@ -425,9 +450,9 @@ async def authenticate(
     is_external = provider is not None
     Activity.set_current_property("baggage.IsThirdPartyToken", str(is_external))
 
-    _logger.info(
-        f"User {blocks_context.user_id} authenticated for tenant {blocks_context.tenant_id} "
-        f"(third_party={is_external})"
+    _logger.debug(
+        "User %s authenticated for tenant %s (third_party=%s)",
+        blocks_context.user_id, blocks_context.tenant_id, is_external,
     )
 
     return payload
@@ -545,6 +570,31 @@ def certificate_validity_error(certificate, now: Optional[datetime] = None) -> O
     return None
 
 
+# Parsing a password-protected PKCS#12 costs tens of milliseconds of CPU on the event loop,
+# so a certificate is parsed once per process and reused. The key is a hash of the bytes and
+# the password: a rotated certificate or a changed password parses again.
+PARSED_CERTIFICATE_CACHE_MAX_ENTRIES = 4096
+_parsed_certificates: Dict[Tuple[bytes, str], Any] = {}
+
+
+def parse_certificate(certificate_data: bytes, password: Optional[str] = None):
+    """create_certificate with a per-process cache. Only a parsed certificate is cached."""
+    if not certificate_data:
+        return create_certificate(certificate_data, password)
+
+    key = (hashlib.sha256(certificate_data).digest(), str(password or ""))
+    certificate = _parsed_certificates.get(key)
+    if certificate is not None:
+        return certificate
+
+    certificate = create_certificate(certificate_data, password)
+    if certificate is not None:
+        if len(_parsed_certificates) >= PARSED_CERTIFICATE_CACHE_MAX_ENTRIES:
+            _parsed_certificates.clear()
+        _parsed_certificates[key] = certificate
+    return certificate
+
+
 def _certificate_cache_ttl(certificate, cap: int) -> int:
     """The cap, or the seconds the certificate has left if fewer."""
     remaining = certificate.not_valid_after_utc - datetime.now(timezone.utc)
@@ -608,7 +658,7 @@ async def get_tenant_cert(cache_client: CacheClient, tenant: Tenant, tenant_id: 
     if not cert_bytes:
         return None
 
-    certificate = create_certificate(cert_bytes, tenant.jwt_token_parameters.public_certificate_password)
+    certificate = parse_certificate(cert_bytes, tenant.jwt_token_parameters.public_certificate_password)
     if certificate is None:
         return None
 
@@ -653,7 +703,7 @@ async def validate_jwt_token(
         raise HTTPException(500, "Failed to load certificate")
     
     # Create certificate and extract public key
-    cert = create_certificate(cert_bytes, tenant.jwt_token_parameters.public_certificate_password)
+    cert = parse_certificate(cert_bytes, tenant.jwt_token_parameters.public_certificate_password)
     if not cert:
         raise HTTPException(500, "Failed to load certificate")
 
@@ -674,7 +724,7 @@ async def validate_jwt_token(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
     ).decode('utf-8')
-    
+
     # Decode and validate
     try:
         payload = jwt.decode(
@@ -900,7 +950,7 @@ async def _resolve_certificate_key(
             return None
         fetched = True
 
-    certificate = create_certificate(certificate_data, password)
+    certificate = parse_certificate(certificate_data, password)
     if certificate is None:
         # create_certificate tries PKCS#12 first and falls back to a bare certificate,
         # so arriving here means neither worked. A wrong passphrase looks exactly like
@@ -1467,6 +1517,19 @@ async def check_standard_access(
     return has_access
 
 
+async def _db_call(db_context: DbContext, collection_name: str, tenant_id: Optional[str], method: str, *args):
+    """One database call that does not block the event loop. The async collection is used when the
+    provider has one; a provider without it (an older wrapper) hands out the synchronous collection,
+    and the call then runs on a worker thread."""
+    get_async_collection = getattr(db_context, "get_async_collection", None)
+    if inspect.iscoroutinefunction(get_async_collection):
+        collection = await get_async_collection(collection_name, tenant_id=tenant_id)
+        return await getattr(collection, method)(*args)
+    collection = await db_context.get_collection(collection_name, tenant_id=tenant_id)
+    result = await asyncio.to_thread(getattr(collection, method), *args)
+    return await result if inspect.isawaitable(result) else result
+
+
 async def _check_quota(
     context: BlocksContext,
     resource_name: str,
@@ -1475,13 +1538,14 @@ async def _check_quota(
     """
     Check if user is within rate limit quota for resource.
     
-    Returns False once Usage has reached Limit. Allows the call when no limit is
-    configured for the resource, or when the limit cannot be read.
+    Returns False once Usage has reached Limit, and when the tenant has no database routing
+    (fail closed, as genesis-net does). Allows the call when no limit is configured for the
+    resource, or when the limit cannot be read for any other reason.
     """
     try:
-        collection = await db_context.get_collection("ResourceLimits", tenant_id=context.tenant_id)
-        
-        resource_limit = await collection.find_one({"Resource": resource_name})
+        resource_limit = await _db_call(
+            db_context, "ResourceLimits", context.tenant_id, "find_one", {"Resource": resource_name}
+        )
         if not resource_limit:
             return True  # No limit configured, allow access
         
@@ -1494,6 +1558,13 @@ async def _check_quota(
             return False
         
         return True
+    except TenantDatabaseMissingError:
+        # Tenant id and resource only: nothing from the exception, so no connection detail can leak.
+        _logger.warning(
+            "Quota check refused for %s: tenant %r has no database routing",
+            resource_name, (context.tenant_id or "")[:64],
+        )
+        return False
     except Exception as e:
         _logger.error(f"Error checking quota for {resource_name}: {e}")
         return True  # Allow on error
@@ -1524,7 +1595,6 @@ async def _check_permission(
         if not effective_tenant_id:
             return False
 
-        collection = await db_context.get_collection("Permissions", tenant_id=effective_tenant_id)
         organization_id = getattr(bc, 'organization_id', None) if bc else None
         if not organization_id or not str(organization_id).strip():
             organization_id = "default"
@@ -1561,7 +1631,7 @@ async def _check_permission(
             "$or": or_conditions
         }
 
-        count = await collection.count_documents(query)
+        count = await _db_call(db_context, "Permissions", effective_tenant_id, "count_documents", query)
         has_access = count > 0
 
         if not has_access:

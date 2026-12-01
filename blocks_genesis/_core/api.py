@@ -10,10 +10,11 @@ from typing import List, Optional, Sequence, Union
 from blocks_genesis._cache.cache_provider import CacheProvider
 from blocks_genesis._cache.redis_client import RedisClient
 from blocks_genesis._core.configuration import get_setting_list, is_local_deployment
+from blocks_genesis._core.loop_watchdog import start_loop_watchdog, stop_loop_watchdog
 from blocks_genesis._core.secret_loader import SecretLoader, get_blocks_secret
-from blocks_genesis._database.db_context import DbContext
+from blocks_genesis._database.db_context import DbContext, close_async_database_clients
 from blocks_genesis._database.mongo_context import MongoDbContextProvider
-from blocks_genesis._lmt.log_config import configure_logger
+from blocks_genesis._lmt.log_config import configure_logger, stop_background_logging
 from blocks_genesis._lmt.mongo_log_exporter import MongoHandler
 from blocks_genesis._lmt.tracing import configure_tracing
 from blocks_genesis._message.azure.azure_message_client import AzureMessageClient
@@ -36,6 +37,13 @@ logger = logging.getLogger(__name__)
 
 TRUSTED_PROXY_HOSTS_KEY = "BLOCKS_TRUSTED_PROXY_HOSTS"
 
+# Compression runs on the event loop. Level 9 took 3.9 s for 15.8 MB of JSON, level 1 took 0.25 s.
+GZIP_MINIMUM_SIZE = 1000
+GZIP_COMPRESS_LEVEL = 1
+
+# The per-chunk receive and send spans cost one span for every chunk of an upload or a stream.
+EXCLUDED_ASGI_SPANS = ["receive", "send"]
+
 async def configure_lifespan(name: str, message_config: MessageConfiguration):
     logger.info("Initializing services...")
     logger.info("Loading secrets before app creation...")
@@ -44,6 +52,7 @@ async def configure_lifespan(name: str, message_config: MessageConfiguration):
     logger.info("Secrets loaded successfully!")
     
     configure_logger()
+    start_loop_watchdog()
     logger.info("Logger started")
 
     # Enable tracing after secrets are loaded
@@ -88,6 +97,8 @@ def fast_api_app(lifespan, **kwargs: FastAPI) -> FastAPI:
     
 async def close_lifespan():
     logger.info("Shutting down services...")
+    stop_loop_watchdog()
+    await close_async_database_clients()
 
     try:
         await RabbitMessageClient.get_instance().close()
@@ -98,6 +109,7 @@ async def close_lifespan():
     except RuntimeError:
         pass
     # Shutdown logic
+    stop_background_logging()
     if hasattr(MongoHandler, '_mongo_logger') and MongoHandler._mongo_logger:
         MongoHandler._mongo_logger.stop()
         
@@ -139,10 +151,10 @@ def configure_genesis(app: FastAPI, show_docs: bool = False, serve_static: bool 
         cors_origins: Origins allowed by CORS in addition to BLOCKS_CORS_ALLOWED_ORIGINS and the tenants' application domains
     """
     app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=_trusted_proxy_hosts())
-    app.add_middleware(GZipMiddleware)
+    app.add_middleware(GZipMiddleware, minimum_size=GZIP_MINIMUM_SIZE, compresslevel=GZIP_COMPRESS_LEVEL)
     app.add_middleware(TenantValidationMiddleware, included_paths=["/api"])
     app.add_middleware(GlobalExceptionHandlerMiddleware)
-    FastAPIInstrumentor.instrument_app(app)
+    FastAPIInstrumentor.instrument_app(app, exclude_spans=EXCLUDED_ASGI_SPANS)
     app.add_middleware(GenesisCORSMiddleware, allowed_origins=list(cors_origins or []))
     if not show_docs:
         _remove_docs_routes(app)
