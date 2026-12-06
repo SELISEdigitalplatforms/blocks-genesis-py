@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class BlocksSecret(BaseModel):
@@ -18,4 +18,8 @@ class BlocksSecret(BaseModel):
     DevDatabaseConnectionString: str = ""
     OtherDatabaseConnectionString: str = ""
     RootDatabaseName: str = ""
+    # Optional key ring for an encrypted Tenants.DbConnectionString:
+    # "<version>:<base64 32-byte key>" entries joined by ";", first = current.
+    # Blank means stored values are plain. See _tenant/tenant_db_connection_protector.py.
+    TenantDbEncryptionKeys: str = Field(default="", repr=False)
 
