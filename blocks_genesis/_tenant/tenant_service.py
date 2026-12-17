@@ -11,10 +11,6 @@ from blocks_genesis._cache import CacheClient
 from blocks_genesis._cache.cache_provider import CacheProvider
 from blocks_genesis._core.secret_loader import get_blocks_secret
 from blocks_genesis._tenant.tenant import Tenant
-from blocks_genesis._tenant.tenant_db_connection_protector import (
-    TenantDbConnectionProtectionError,
-    TenantDbConnectionProtector,
-)
 
 _logger = logging.getLogger(__name__)
 
@@ -84,13 +80,9 @@ class TenantService:
     _clock = staticmethod(time.monotonic)
     _domain_index: Optional[Dict[str, list]] = None
     _revalidation_interval = TENANT_REVALIDATION_INTERVAL_SECONDS
-    # No key: plain stored values pass through, an encrypted one is never cached.
-    _connection_protector = TenantDbConnectionProtector(None)
 
     def __init__(self):
         self._blocks_secret = get_blocks_secret()
-        # A malformed key ring fails startup here; the error holds no key.
-        self._connection_protector = TenantDbConnectionProtector.from_blocks_secret(self._blocks_secret)
         self.cache: CacheClient = CacheProvider.get_client()
         if not self.cache:
             raise RuntimeError("Cache client not initialized")
@@ -189,9 +181,7 @@ class TenantService:
             self._drop_tenant(tenant_id, *([tenant.tenant_id] if tenant else []))
             self._remember_unknown(self._unknown_tenants, tenant_id)
             return None
-        if not self._cache_tenant(tenant):
-            # Its connection string cannot be decrypted; a copy already cached stays.
-            return None
+        self._cache_tenant(tenant)
         return tenant
 
     async def get_tenant_by_domain(self, domain: str) -> Optional[Tenant]:
@@ -229,9 +219,8 @@ class TenantService:
             if tenant_dict:
                 tenant = Tenant(**tenant_dict)
                 if not tenant.is_disabled:
-                    # None when its connection string cannot be decrypted; the domain is
-                    # not remembered as unknown, since the tenant exists.
-                    return tenant if self._cache_tenant(tenant) else None
+                    self._cache_tenant(tenant)
+                    return tenant
         except Exception as e:
             _logger.exception(f"Error getting tenant by domain {domain}: {e}")
             return None
@@ -331,34 +320,13 @@ class TenantService:
         loaded = self._tenant_loaded_at.get(tenant_id)
         return loaded is not None and self._clock() - loaded >= self._revalidation_interval
 
-    def _cache_tenant(self, tenant: Tenant) -> bool:
-        """Caches a freshly read tenant. The stored (maybe encrypted) connection string is
-        decrypted here, once per read, and only the plain copy is kept, as genesis-net
-        Tenants.TryCacheTenant does. A tenant whose value cannot be decrypted is not cached
-        (an error naming the tenant is logged) and any copy already cached stays.
-        Returns False when nothing was cached."""
-        if not self._decrypt_connection_string(tenant):
-            return False
+    def _cache_tenant(self, tenant: Tenant) -> None:
         previous = self._tenant_cache.get(tenant.tenant_id)
         if previous is None or self._tenant_domains(previous) != self._tenant_domains(tenant):
             self._domain_index = None
         self._tenant_cache[tenant.tenant_id] = tenant
         self._tenant_loaded_at[tenant.tenant_id] = self._clock()
         self._unknown_tenants.pop(_unknown_key(tenant.tenant_id), None)
-        return True
-
-    def _decrypt_connection_string(self, tenant: Tenant) -> bool:
-        try:
-            tenant.db_connection_string = self._connection_protector.decrypt(
-                tenant.tenant_id, tenant.db_connection_string)
-            return True
-        except (TenantDbConnectionProtectionError, ValueError) as e:
-            # The error names the tenant and the reason, never the value or a key.
-            _logger.error(
-                "Tenant %r not cached: its database connection string cannot be decrypted (%s)",
-                (tenant.tenant_id or "")[:64], e,
-            )
-            return False
 
     def _drop_tenant(self, *tenant_ids: str) -> None:
         for tenant_id in tenant_ids:
@@ -476,9 +444,7 @@ class TenantService:
             _logger.info("Tenant %r removed from cache (missing or disabled)", tenant_id[:64])
             return
 
-        if not self._cache_tenant(tenant):
-            # Keep the copy we have; the error is already logged.
-            return
+        self._cache_tenant(tenant)
         # The requested id may differ from the stored TenantId (matched on _id).
         self._unknown_tenants.pop(_unknown_key(tenant_id), None)
         # A new or changed tenant may own a domain that was unknown.
