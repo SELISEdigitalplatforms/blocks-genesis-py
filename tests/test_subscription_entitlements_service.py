@@ -22,6 +22,7 @@ _OPERATORS = {
     "$in": lambda actual, expected: actual in expected,
     "$lte": lambda actual, expected: actual is not None and actual <= expected,
     "$gt": lambda actual, expected: actual is not None and actual > expected,
+    "$ne": lambda actual, expected: actual != expected,
 }
 
 
@@ -434,14 +435,24 @@ async def test_the_plan_read_is_scoped_to_the_tenant_org_and_live_statuses(provi
     # The literals are the point: they pin the wire values blocks-utilities writes for
     # Active and Trialing, so a wrong enum mapping cannot make this test agree with it.
     assert [branch["SubscriptionStatus"] for branch in filt["$or"]] == [3, 2]
-    assert "$gt" in filt["$or"][1]["CurrentPeriodEndUtc"]
+    assert filt["$or"][1]["$or"][0] == {"CancelAtPeriodEnd": {"$ne": True}}
+    assert "$gt" in filt["$or"][1]["$or"][1]["CurrentPeriodEndUtc"]
 
 
 @pytest.mark.asyncio
-async def test_a_trialing_plan_stops_counting_once_the_trial_has_ended(provider):
-    ended = _entitlement_doc(status=2)
-    ended["CurrentPeriodEndUtc"] = datetime.now(timezone.utc) - timedelta(hours=1)
-    provider.entitlements().docs = [ended]
+async def test_a_trialing_plan_keeps_counting_after_the_opening_fee_period_of_a_long_trial(provider):
+    long_trial = _entitlement_doc(status=2)
+    long_trial["CurrentPeriodEndUtc"] = datetime.now(timezone.utc) - timedelta(days=5)
+    provider.entitlements().docs = [long_trial]
+    assert len(await get_current_entitlement_docs("t1", "default")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_trialing_plan_stops_counting_once_its_cancellation_has_taken_effect(provider):
+    cancelled = _entitlement_doc(status=2)
+    cancelled["CancelAtPeriodEnd"] = True
+    cancelled["CurrentPeriodEndUtc"] = datetime.now(timezone.utc) - timedelta(hours=1)
+    provider.entitlements().docs = [cancelled]
     assert await get_current_entitlement_docs("t1", "default") == []
 
 
