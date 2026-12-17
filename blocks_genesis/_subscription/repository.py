@@ -30,18 +30,25 @@ _ENTITLEMENTS_CURRENT = "SubscriptionEntitlementsCurrent"
 _NEWEST_FIRST = [("PeriodStartUtc", -1), ("_id", -1)]
 
 def _live_status(now: datetime) -> Dict[str, Any]:
-    """Active rows, plus trialing rows whose trial has not ended.
+    """Active rows, plus trialing rows whose cancellation has not taken effect.
 
     A trial grants its plan the same as a paid subscription does, so its entitlements and
-    usage balances both count as live. A trial's usage window can outlast the trial itself, so
-    a trialing row is also bounded by CurrentPeriodEndUtc. An active row is not: a renewal
-    sweep that runs late must not cut off a paying subscriber.
+    usage balances both count as live, the same as blocks-utilities counts them.
+
+    CurrentPeriodEndUtc is the fee period, not the trial: a trial of 12 months keeps its
+    opening one-month fee period until the trial ends, so that date passes in the first
+    month. Bounding a trialing row by it would hide the plan from month two on. The trial's
+    own end moves the status, which drops the row. Only a cancellation scheduled for the
+    period end is cut off by that date.
     """
     return {"$or": [
         {"SubscriptionStatus": int(SubscriptionStatus.ACTIVE)},
         {
             "SubscriptionStatus": int(SubscriptionStatus.TRIALING),
-            "CurrentPeriodEndUtc": {"$gt": now},
+            "$or": [
+                {"CancelAtPeriodEnd": {"$ne": True}},
+                {"CurrentPeriodEndUtc": {"$gt": now}},
+            ],
         },
     ]}
 
