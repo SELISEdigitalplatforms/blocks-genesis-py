@@ -396,6 +396,7 @@ Secret names resolved from the vault (the fields of `BlocksSecret`):
 | `ServiceName` | Service identifier; overwritten at load time with the name passed to `configure_lifespan` or `WorkerConsoleApp`. |
 | `DatabaseConnectionString` | Root tenant metadata database connection string. |
 | `RootDatabaseName` | Root database containing tenant and authorization metadata. |
+| `TenantDbEncryptionKeys` | Optional. Key ring for an encrypted `Tenants.DbConnectionString`, same format as blocks-genesis-net: `<version>:<base64 32-byte key>` entries joined by `;`, first = current. A stored `enc:v1:<version>:<base64(nonce12\|cipher\|tag16)>` value (AES-256-GCM, AAD `tenant-db:<TenantId>`) is decrypted once when the tenant is cached; a plain value passes through. A tenant whose value cannot be decrypted (no or unknown key, changed value, value of another tenant) is not served, and the error names only the tenant. A malformed key ring fails startup. |
 
 Startup fails when `CacheConnectionString`, `DatabaseConnectionString`, or `RootDatabaseName` is missing or empty; the error names the missing secrets, never their values.
 
