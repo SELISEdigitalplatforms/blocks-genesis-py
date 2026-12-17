@@ -29,6 +29,7 @@ _OPERATORS = {
     "$in": lambda actual, expected: actual in expected,
     "$lte": lambda actual, expected: actual is not None and actual <= expected,
     "$gt": lambda actual, expected: actual is not None and actual > expected,
+    "$ne": lambda actual, expected: actual != expected,
 }
 
 
@@ -224,9 +225,16 @@ async def test_filters_by_tenant_org_live_status_and_current_period(provider):
     # The literals are the point: they pin the wire values blocks-utilities writes for Active and Trialing.
     # Deriving it from the enum here would make this test agree with any mapping, including a
     # wrong one -- which is exactly the drift that made every active row invisible.
+    fee_period_end = filt["$or"][1]["$or"][1]["CurrentPeriodEndUtc"]["$gt"]
     assert filt["$or"] == [
         {"SubscriptionStatus": 3},
-        {"SubscriptionStatus": 2, "CurrentPeriodEndUtc": {"$gt": filt["$or"][1]["CurrentPeriodEndUtc"]["$gt"]}},
+        {
+            "SubscriptionStatus": 2,
+            "$or": [
+                {"CancelAtPeriodEnd": {"$ne": True}},
+                {"CurrentPeriodEndUtc": {"$gt": fee_period_end}},
+            ],
+        },
     ]
     assert "$lte" in filt["PeriodStartUtc"]
     assert "$gt" in filt["PeriodEndUtc"]
@@ -253,13 +261,24 @@ async def test_active_and_trialing_are_fetched_past_due_and_unpaid_are_excluded(
 
 
 @pytest.mark.asyncio
-async def test_trialing_row_is_excluded_once_the_trial_has_ended(provider):
-    # The usage window outlasts the trial, so the trial's own end must cut the row off.
-    trial_over = _usage_doc(meter_key="trial-over", status=2)
-    trial_over["CurrentPeriodEndUtc"] = datetime.now(timezone.utc) - timedelta(hours=1)
-    provider.collection.docs = [trial_over, _usage_doc(meter_key="trial-live", status=2)]
+async def test_trialing_row_stays_live_after_the_opening_fee_period_of_a_long_trial(provider):
+    long_trial = _usage_doc(meter_key="long-trial", status=2)
+    long_trial["CurrentPeriodEndUtc"] = datetime.now(timezone.utc) - timedelta(days=5)
+    provider.collection.docs = [long_trial]
     result = await SubscriptionUsageService.get_usage_current(tenant_id="t1", organization_id="default")
-    assert [r.meter_key for r in result] == ["trial-live"]
+    assert [r.meter_key for r in result] == ["long-trial"]
+
+
+@pytest.mark.asyncio
+async def test_trialing_row_is_excluded_once_its_cancellation_has_taken_effect(provider):
+    cancelled = _usage_doc(meter_key="cancelled", status=2)
+    cancelled["CancelAtPeriodEnd"] = True
+    cancelled["CurrentPeriodEndUtc"] = datetime.now(timezone.utc) - timedelta(hours=1)
+    scheduled = _usage_doc(meter_key="scheduled", status=2)
+    scheduled["CancelAtPeriodEnd"] = True
+    provider.collection.docs = [cancelled, scheduled]
+    result = await SubscriptionUsageService.get_usage_current(tenant_id="t1", organization_id="default")
+    assert [r.meter_key for r in result] == ["scheduled"]
 
 
 @pytest.mark.asyncio
