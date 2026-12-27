@@ -193,7 +193,8 @@ def test_the_warning_names_the_route_and_caller_but_not_the_path_or_token(world)
         "reason": "PlainRootToken", "method": "GET", "route": "/data/{item_id}",
         "tenantId": "ROOT", "userId": "rahim", "clientId": "", "impersonated": False,
     }
-    assert "secret-id" not in json.dumps(warning) and PLAIN_ROOT not in json.dumps(warning)
+    assert "secret-id" not in json.dumps(warning)
+    assert PLAIN_ROOT not in json.dumps(warning)
 
 
 def test_a_refused_sign_in_is_not_left_in_the_context(world):
@@ -206,10 +207,10 @@ def test_a_refused_sign_in_is_not_left_in_the_context(world):
             BlocksContextManager.create(tenant_id="ROOT", original_tenant_id="ROOT", is_authenticated=False)
         )
         request = MagicMock(headers={"Authorization": f"Bearer {PLAIN_ROOT}"}, cookies={}, scope={}, method="GET")
+        tenant_service, cache_client = auth.get_tenant_service(), MagicMock()
         with pytest.raises(auth.HTTPException) as refused:
-            await auth.authenticate(request, auth.get_tenant_service(), MagicMock())
+            await auth.authenticate(request, tenant_service, cache_client)
         seen.append((refused.value.status_code, BlocksContextManager.get_context().is_authenticated))
-
 
     asyncio.run(run())
     assert seen == [(403, False)]
@@ -220,7 +221,8 @@ def test_an_unknown_mode_warns_once_without_its_value(world, caplog):
     world.get(PLAIN_ROOT)
     world.get(PLAIN_ROOT)
     lines = [r.getMessage() for r in caplog.records if "is not Off, Audit or Enforce" in r.getMessage()]
-    assert len(lines) == 1 and "s3cret" not in lines[0]
+    assert len(lines) == 1
+    assert "s3cret" not in lines[0]
 
 
 def test_the_mark_is_exported():
