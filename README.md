@@ -42,7 +42,7 @@ Key use cases:
 
 - **FastAPI bootstrap utilities**: `fast_api_app`, `configure_lifespan`, `configure_genesis`, and `close_lifespan` wire the full service lifecycle.
 - **Multi-tenant request middleware**: resolves the tenant from the `x-blocks-key` header (or query parameter) or the request domain and injects request context.
-- **Authorization dependency**: `authorize()` provides JWT authentication (tenant certificate, JWKS, or third-party public certificate) plus role and permission checks.
+- **Authorization dependency**: `authorize()` provides JWT authentication (tenant certificate, JWKS, or third-party public certificate) plus role and permission checks. `protected_endpoint()` is the same check under genesis-net's `[ProtectedEndPoint]` name.
 - **Azure Key Vault secret loading**: loads service secrets into the typed `BlocksSecret` model at startup using `DefaultAzureCredential`.
 - **Redis cache provider**: unified sync/async cache API with pub/sub and tracing metadata.
 - **MongoDB context provider**: tenant-aware database and collection resolution with connection caching.
@@ -307,8 +307,9 @@ Everything below is importable from the top-level `blocks_genesis` package.
 |---|---|
 | App and worker bootstrap | `fast_api_app`, `configure_lifespan`, `configure_genesis`, `close_lifespan`, `WorkerConsoleApp` |
 | Configuration | `load_configurations`, `get_configurations` |
-| Auth and context | `authorize`, `BlocksContext`, `BlocksContextManager` |
+| Auth and context | `authorize`, `protected_endpoint`, `has_permission`, `BlocksContext`, `BlocksContextManager` |
 | Tenancy | `Tenant`, `TenantService`, `get_tenant_service` |
+| Root tenant guard | `root_console_api` |
 | Cache | `CacheClient`, `CacheProvider` |
 | Database | `DbContext`, `BaseEntity` |
 | Messaging | `MessageClient`, `AzureMessageClient`, `RabbitMessageClient`, `ConsumerMessage`, `MessageConfiguration`, `AzureServiceBusConfiguration`, `RabbitMqConfiguration`, `ConsumerSubscription` |
@@ -320,6 +321,9 @@ Everything below is importable from the top-level `blocks_genesis` package.
 Notes:
 
 - `authorize(resource_name, bypass_authorization=False)` returns a FastAPI dependency. `resource_name` is required unless `bypass_authorization=True`; a missing name on a protected endpoint raises `ValueError` at route definition time.
+- `protected_endpoint(resource_name)` signs the caller in and requires that one permission, like `[ProtectedEndPoint("...")]` in genesis-net. It is `authorize(resource_name)` without the bypass option.
+- `await has_permission(resource_name)` answers the same question for code that is not an HTTP route, such as a shared service or a background worker. It reads the current `BlocksContext` and is `False` when nobody is signed in there. A worker that rebuilds the context must pass `impersonated` and `original_tenant_id`, or an impersonated caller is checked in the wrong tenant.
+- A request is signed in once. Further `authorize(...)` or `protected_endpoint(...)` dependencies on it, such as a route's own on top of its router's, reuse that sign-in and only check their permission; every one of them must pass.
 - `get_tenant_service().get_root_tenant_id_async()` returns the root tenant's id, read from the root database (loaded once at startup, or on first call if that load failed); the sync `get_root_tenant_id()` returns the same stored id. Tenant updates on the cache channel never change it.
 - A tenant update on the cache channel only names the tenant: each process re-reads that tenant from the root database and never applies the message's own fields. A tenant missing or disabled there is dropped; if the read fails, the process keeps its current copy.
 - Each process re-reads a cached tenant from the root database once it is a minute old; a tenant that is missing or disabled there is dropped, and if the read fails the current copy is kept for another minute. A disabled tenant is treated as unknown, and an unknown tenant key or domain is remembered for 30 seconds. Revalidation costs one root-database read per cached tenant per minute in each process, and on RabbitMQ a message whose tenant cannot be read is acknowledged and logged rather than retried (Azure Service Bus retries it). Lookups by tenant id and by domain leave disabled records out of the query, so a tenant whose records include a disabled duplicate resolves to its enabled record.
@@ -339,6 +343,19 @@ load_configurations("config")  # loads config/<APP_ENV>.json, APP_ENV defaults t
 settings = get_configurations()
 ```
 
+### Permission check mode
+
+`PermissionCheckMode` is an environment variable that decides what a missing permission does, for every `authorize("...")`, `protected_endpoint("...")` and `has_permission("...")` of the service. Case is ignored; a missing or unknown value means `Enforce`.
+
+| Value | A caller without the permission |
+|---|---|
+| `Enforce` (default) | gets `403` |
+| `Audit` | is let through, and a `permission_audited` security warning is logged |
+
+The warning's `permissionTenantId` and `organizationId` say where the permission record is missing; for an impersonated caller that is the home tenant, not the tenant being worked in. A permission that cannot be read, for example while the database is down, counts as missing in both modes.
+
+Use `Audit` only while permission records are being rolled out: it also opens endpoints whose permissions were enforced before. Sign-in and the `ResourceLimits` quota are enforced in both modes.
+
 ### Origin and proxy settings
 
 The two `BLOCKS_` settings are read from the environment first (comma-separated), then from a top-level key of the loaded configuration (a list or comma-separated values).
@@ -348,6 +365,28 @@ The two `BLOCKS_` settings are read from the environment first (comma-separated)
 | `BLOCKS_CORS_ALLOWED_ORIGINS` | none | Origins CORS allows in addition to the tenants' application domains, for example `https://admin.example.com`. |
 | `BLOCKS_TRUSTED_PROXY_HOSTS` | `*` | Hosts (IP addresses or CIDR networks) whose `X-Forwarded-For` and `X-Forwarded-Proto` are trusted. When it is `*` and the service is not local, a warning is logged at startup. |
 | `is_local` | `false` | Configuration key only. `true` marks a local deployment, the only case where `localhost` origins are accepted. A service that never calls `load_configurations` is treated as not local. |
+
+### Root tenant guard
+
+Every console user signs in to the root tenant, and that sign-in holds every root permission. The guard keeps such a sign-in away from the root tenant's own data, like genesis-net's root tenant guard. It runs on every sign-in, so it covers every `authorize(...)` route and any code that calls `authenticate()` itself.
+
+| Token's tenant | Token | Request tenant | Result | `reason` in the log |
+|---|---|---|---|---|
+| not root | any | any | allowed | |
+| root | impersonation | root | allowed | |
+| root | impersonation | not root | refused | `RequestTenantNotRoot` |
+| root | a console user's own token, or a machine token | root | refused | `PlainRootToken` |
+| cannot be found | any | any | refused | `TenantNotFound` |
+
+`RootTenantGuardMode` is an environment variable; case is ignored:
+
+| Value | A refused request |
+|---|---|
+| `Audit` (default, also for an unknown value) | goes on, and a `root_tenant_guard_audited` security warning is logged |
+| `Enforce` | gets `403`, and `root_tenant_guard_refused` is logged |
+| `Off` | goes on, nothing is logged |
+
+Put `@root_console_api` on an endpoint the console calls on purpose with its own sign-in. That endpoint must check itself what the caller may do. Run in `Audit` first, mark the endpoints the warnings show are needed, then set `Enforce`.
 
 ### Signing key fetching
 
