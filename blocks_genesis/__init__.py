@@ -32,6 +32,7 @@ from blocks_genesis._auth.auth import (
     subscription_usage_snapshot,
 )
 from blocks_genesis._message.message_configuration import AzureServiceBusConfiguration, RabbitMqConfiguration, ConsumerSubscription, MessageConfiguration
+from blocks_genesis._auth.root_tenant_guard import root_console_api
 from blocks_genesis._core.azure_key_vault import AzureKeyVault
 from blocks_genesis._subscription.context import SubscriptionUsageContext
 from blocks_genesis._subscription.usage_service import SubscriptionUsageService
@@ -102,6 +103,7 @@ __all__ = [
     "subscription_usage_snapshot",
     "resolve_subscription_usage",
     "resolve_subscription_usage_snapshot",
+    "root_console_api",
     "fast_api_app",
     "AzureKeyVault",
     "SubscriptionUsageContext",
