@@ -42,7 +42,7 @@ Key use cases:
 
 - **FastAPI bootstrap utilities**: `fast_api_app`, `configure_lifespan`, `configure_genesis`, and `close_lifespan` wire the full service lifecycle.
 - **Multi-tenant request middleware**: resolves the tenant from the `x-blocks-key` header (or query parameter) or the request domain and injects request context.
-- **Authorization dependency**: `authorize()` provides JWT authentication (tenant certificate, JWKS, or third-party public certificate) plus role and permission checks.
+- **Authorization dependency**: `authorize()` provides JWT authentication (tenant certificate, JWKS, or third-party public certificate) plus role and permission checks. `protected_endpoint()` is the same check under genesis-net's `[ProtectedEndPoint]` name.
 - **Azure Key Vault secret loading**: loads service secrets into the typed `BlocksSecret` model at startup using `DefaultAzureCredential`.
 - **Redis cache provider**: unified sync/async cache API with pub/sub and tracing metadata.
 - **MongoDB context provider**: tenant-aware database and collection resolution with connection caching.
@@ -307,7 +307,7 @@ Everything below is importable from the top-level `blocks_genesis` package.
 |---|---|
 | App and worker bootstrap | `fast_api_app`, `configure_lifespan`, `configure_genesis`, `close_lifespan`, `WorkerConsoleApp` |
 | Configuration | `load_configurations`, `get_configurations` |
-| Auth and context | `authorize`, `BlocksContext`, `BlocksContextManager` |
+| Auth and context | `authorize`, `protected_endpoint`, `BlocksContext`, `BlocksContextManager` |
 | Tenancy | `Tenant`, `TenantService`, `get_tenant_service` |
 | Cache | `CacheClient`, `CacheProvider` |
 | Database | `DbContext`, `BaseEntity` |
@@ -320,6 +320,8 @@ Everything below is importable from the top-level `blocks_genesis` package.
 Notes:
 
 - `authorize(resource_name, bypass_authorization=False)` returns a FastAPI dependency. `resource_name` is required unless `bypass_authorization=True`; a missing name on a protected endpoint raises `ValueError` at route definition time.
+- `protected_endpoint(resource_name)` signs the caller in and requires that one permission, like `[ProtectedEndPoint("...")]` in genesis-net. It is `authorize(resource_name)` without the bypass option.
+- A request is signed in once. Further `authorize(...)` or `protected_endpoint(...)` dependencies on it, such as a route's own on top of its router's, reuse that sign-in and only check their permission; every one of them must pass.
 - `get_tenant_service().get_root_tenant_id_async()` returns the root tenant's id, read from the root database (loaded once at startup, or on first call if that load failed); the sync `get_root_tenant_id()` returns the same stored id. Tenant updates on the cache channel never change it.
 - A tenant update on the cache channel only names the tenant: each process re-reads that tenant from the root database and never applies the message's own fields. A tenant missing or disabled there is dropped; if the read fails, the process keeps its current copy.
 - Each process re-reads a cached tenant from the root database once it is a minute old; a tenant that is missing or disabled there is dropped, and if the read fails the current copy is kept for another minute. A disabled tenant is treated as unknown, and an unknown tenant key or domain is remembered for 30 seconds. Revalidation costs one root-database read per cached tenant per minute in each process, and on RabbitMQ a message whose tenant cannot be read is acknowledged and logged rather than retried (Azure Service Bus retries it). Lookups by tenant id and by domain leave disabled records out of the query, so a tenant whose records include a disabled duplicate resolves to its enabled record.
@@ -338,6 +340,19 @@ from blocks_genesis import load_configurations, get_configurations
 load_configurations("config")  # loads config/<APP_ENV>.json, APP_ENV defaults to dev
 settings = get_configurations()
 ```
+
+### Permission check mode
+
+`PermissionCheckMode` is an environment variable that decides what a missing permission does, for every `authorize("...")` and `protected_endpoint("...")` of the service. Case is ignored; a missing or unknown value means `Enforce`.
+
+| Value | A caller without the permission |
+|---|---|
+| `Enforce` (default) | gets `403` |
+| `Audit` | is let through, and a `permission_audited` security warning is logged |
+
+The warning's `permissionTenantId` and `organizationId` say where the permission record is missing; for an impersonated caller that is the home tenant, not the tenant being worked in. A permission that cannot be read, for example while the database is down, counts as missing in both modes.
+
+Use `Audit` only while permission records are being rolled out: it also opens endpoints whose permissions were enforced before. Sign-in and the `ResourceLimits` quota are enforced in both modes.
 
 ### Origin and proxy settings
 
