@@ -32,6 +32,7 @@ from blocks_genesis._auth.key_fetch import (
     fetch_key_material,
     get_jwks_cache,
 )
+from blocks_genesis._auth.permission_check_mode import PermissionCheckMode, permission_check_mode
 from blocks_genesis._auth.security_log import security_log
 from blocks_genesis._auth.third_party_provider import ThirdPartyJwtProvider
 from blocks_genesis._auth.third_party_provider_store import get_third_party_provider_store
@@ -39,6 +40,7 @@ from blocks_genesis._auth.third_party_selector import (
     ThirdPartyProviderSelection,
     select as select_third_party_provider,
 )
+from blocks_genesis._auth.root_tenant_guard import guard_root_tenant
 from blocks_genesis._cache import CacheClient
 from blocks_genesis._cache.cache_provider import CacheProvider
 from blocks_genesis._delegation.context import AuthClaimsContext
@@ -366,6 +368,26 @@ def _third_party_context(
     return payload, blocks_context
 
 
+class _SignIn(NamedTuple):
+    context: BlocksContext
+    claims: Dict[str, Any]
+
+
+def _restore_sign_in(request: Request) -> bool:
+    """Put back the sign-in an earlier authenticate() left on this request; False when there is none.
+
+    A second authenticate() is not a repeat of the first: the context in scope by then names
+    the token's tenant, not the request's, so an impersonated caller would be judged against
+    the wrong one. Checked by type, because only authenticate() writes this value.
+    """
+    sign_in = getattr(getattr(request, "state", None), "_blocks_sign_in", None)
+    if not isinstance(sign_in, _SignIn):
+        return False
+    BlocksContextManager.set_context(sign_in.context)
+    AuthClaimsContext.set(sign_in.claims)
+    return True
+
+
 async def _refuse_if_access_changed(cache_client: Optional[CacheClient], payload: Dict[str, Any]) -> None:
     refusal = await refused_reason(cache_client, payload)
     if refusal:
@@ -386,7 +408,7 @@ async def authenticate(
     2. Resolve tenant ID (from claims or context)
     3. Load tenant configuration
     4. Validate token (primary or fallback, impersonation-aware)
-    5. Create and store BlocksContext with metadata
+    5. Create the BlocksContext, apply the root tenant guard, and store the context
     6. Set activity properties
 
     Raises HTTPException on authentication failure.
@@ -436,11 +458,14 @@ async def authenticate(
         # The same predicate as the binding, so the two never disagree on odd values.
         blocks_context.impersonated = _is_impersonated(payload)
 
+    await guard_root_tenant(request, blocks_context, tenant, tenant_service)
+
     BlocksContextManager.set_context(blocks_context)
 
     # token_version and security_stamp are not on BlocksContext, but a send needs them to build a
     # delegation grant. Stash the validated claims so it costs no extra I/O later.
     AuthClaimsContext.set(payload)
+    request.state._blocks_sign_in = _SignIn(blocks_context, payload)
 
     # 6. Set activity properties for tracing
     Activity.set_current_property("baggage.UserId", blocks_context.user_id)
@@ -1484,7 +1509,9 @@ async def _run_fallback(
 async def check_standard_access(
     context: BlocksContext,
     resource_name: str,
-    db_context: DbContext
+    db_context: DbContext,
+    *,
+    audit: bool = False,
 ) -> bool:
     """
     Check if user has access to protected resource.
@@ -1494,7 +1521,9 @@ async def check_standard_access(
     2. User is within quota limits
     3. User has required roles or permissions
     
-    Returns True if access is allowed, False otherwise.
+    Returns True if access is allowed, False otherwise. With `audit`, a missing permission,
+    or one that could not be read, is logged and allowed; the resource name, tenant and
+    quota still refuse.
     """
     if not resource_name:
         _logger.warning("Resource name is required for protected endpoint access")
@@ -1513,7 +1542,24 @@ async def check_standard_access(
     roles = context.roles or []
     permissions = context.permissions or []
     
-    has_access = await _check_permission(resource_name, roles, permissions, context.original_tenant_id if context.impersonated else context.tenant_id, db_context)
+    permission_tenant_id = context.original_tenant_id if context.impersonated else context.tenant_id
+    has_access = await _check_permission(resource_name, roles, permissions, permission_tenant_id, db_context)
+    if not has_access and audit:
+        security_log(
+            "permission_audited",
+            "The caller lacks the permission; allowed because PermissionCheckMode is Audit.",
+            detail={
+                "resource": resource_name,
+                "tenantId": context.tenant_id,
+                # Where the missing record belongs: the home tenant under impersonation.
+                "permissionTenantId": permission_tenant_id,
+                "organizationId": context.organization_id,
+                "userId": context.user_id,
+                "roles": roles,
+            },
+            is_warning=True,
+        )
+        return True
     return has_access
 
 
@@ -1659,6 +1705,10 @@ def authorize(resource_name: str = None, bypass_authorization: bool = False):
     """
     FastAPI dependency for authorization with mandatory resource protection.
 
+    The caller is signed in once per request. A further authorize() or protected_endpoint()
+    on the same request, for example a route's own on top of its router's, reuses that
+    sign-in and only checks its permission.
+
     Args:
         resource_name: The protected resource name. Required for protected endpoints
             (i.e. when bypass_authorization is False); optional when authorization
@@ -1679,8 +1729,9 @@ def authorize(resource_name: str = None, bypass_authorization: bool = False):
         cache_client = CacheProvider.get_client()
         db_context = DbContext.get_provider()
 
-        # 1. Authenticate
-        await authenticate(request, tenant_service, cache_client)
+        # 1. Authenticate, unless this request already did
+        if not _restore_sign_in(request):
+            await authenticate(request, tenant_service, cache_client)
 
         context = BlocksContextManager.get_context()
         if not context:
@@ -1695,7 +1746,8 @@ def authorize(resource_name: str = None, bypass_authorization: bool = False):
         has_access = await check_standard_access(
             context=context,
             resource_name=resource_name,
-            db_context=db_context
+            db_context=db_context,
+            audit=permission_check_mode() is PermissionCheckMode.AUDIT,
         )
         
         if not has_access:
@@ -1709,6 +1761,44 @@ def authorize(resource_name: str = None, bypass_authorization: bool = False):
         return context
 
     return Depends(dependency)
+
+
+def protected_endpoint(resource_name: str):
+    """
+    Sign the caller in and require one permission, like genesis-net's [ProtectedEndPoint].
+
+        @app.post("/api/reports", dependencies=[protected_endpoint("my-service::reports::manage")])
+
+    The same check as authorize(resource_name), without a way to bypass it. Raises ValueError
+    at route definition time when resource_name is missing.
+    """
+    return authorize(resource_name)
+
+
+async def has_permission(resource_name: str) -> bool:
+    """
+    Whether the caller in the current BlocksContext may use this permission, for code that is
+    not an HTTP route: a service several routes share, or a background worker.
+
+        if not await has_permission("my-service::reports::manage"):
+            ...  # refuse
+
+    Decides as protected_endpoint(resource_name) does, PermissionCheckMode and quota included,
+    but signs nobody in: False without a signed-in context. A worker that rebuilds the context
+    must keep `impersonated` and `original_tenant_id`, or an impersonated caller is checked in
+    the wrong tenant. Raises ValueError when resource_name is missing.
+    """
+    if not resource_name or not resource_name.strip():
+        raise ValueError("resource_name is required for a permission check")
+    context = BlocksContextManager.get_context()
+    if context is None or not context.is_authenticated:
+        return False
+    return await check_standard_access(
+        context=context,
+        resource_name=resource_name,
+        db_context=DbContext.get_provider(),
+        audit=permission_check_mode() is PermissionCheckMode.AUDIT,
+    )
 
 
 # ============================================================================

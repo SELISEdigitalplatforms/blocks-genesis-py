@@ -11,3 +11,8 @@ regexes = ['''eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiJzZW50aW5lbCJ9\.c2VudGluZWw''']
 description = "Fake HS256 token (sub: x, signature: ln) in tests/test_redaction_cost.py"
 regexTarget = "match"
 regexes = ['''eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiJ4In0\.c2ln''']
+
+[[allowlists]]
+description = "Fake HS256 signing key in tests/test_root_tenant_guard.py"
+regexTarget = "secret"
+regexes = ['''^test-signing-key-of-at-least-32-bytes$''']
