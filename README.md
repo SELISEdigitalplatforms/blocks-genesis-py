@@ -309,6 +309,7 @@ Everything below is importable from the top-level `blocks_genesis` package.
 | Configuration | `load_configurations`, `get_configurations` |
 | Auth and context | `authorize`, `protected_endpoint`, `has_permission`, `BlocksContext`, `BlocksContextManager` |
 | Tenancy | `Tenant`, `TenantService`, `get_tenant_service` |
+| Root tenant guard | `root_console_api` |
 | Cache | `CacheClient`, `CacheProvider` |
 | Database | `DbContext`, `BaseEntity` |
 | Messaging | `MessageClient`, `AzureMessageClient`, `RabbitMessageClient`, `ConsumerMessage`, `MessageConfiguration`, `AzureServiceBusConfiguration`, `RabbitMqConfiguration`, `ConsumerSubscription` |
@@ -364,6 +365,28 @@ The two `BLOCKS_` settings are read from the environment first (comma-separated)
 | `BLOCKS_CORS_ALLOWED_ORIGINS` | none | Origins CORS allows in addition to the tenants' application domains, for example `https://admin.example.com`. |
 | `BLOCKS_TRUSTED_PROXY_HOSTS` | `*` | Hosts (IP addresses or CIDR networks) whose `X-Forwarded-For` and `X-Forwarded-Proto` are trusted. When it is `*` and the service is not local, a warning is logged at startup. |
 | `is_local` | `false` | Configuration key only. `true` marks a local deployment, the only case where `localhost` origins are accepted. A service that never calls `load_configurations` is treated as not local. |
+
+### Root tenant guard
+
+Every console user signs in to the root tenant, and that sign-in holds every root permission. The guard keeps such a sign-in away from the root tenant's own data, like genesis-net's root tenant guard. It runs on every sign-in, so it covers every `authorize(...)` route and any code that calls `authenticate()` itself.
+
+| Token's tenant | Token | Request tenant | Result | `reason` in the log |
+|---|---|---|---|---|
+| not root | any | any | allowed | |
+| root | impersonation | root | allowed | |
+| root | impersonation | not root | refused | `RequestTenantNotRoot` |
+| root | a console user's own token, or a machine token | root | refused | `PlainRootToken` |
+| cannot be found | any | any | refused | `TenantNotFound` |
+
+`RootTenantGuardMode` is an environment variable; case is ignored:
+
+| Value | A refused request |
+|---|---|
+| `Audit` (default, also for an unknown value) | goes on, and a `root_tenant_guard_audited` security warning is logged |
+| `Enforce` | gets `403`, and `root_tenant_guard_refused` is logged |
+| `Off` | goes on, nothing is logged |
+
+Put `@root_console_api` on an endpoint the console calls on purpose with its own sign-in. That endpoint must check itself what the caller may do. Run in `Audit` first, mark the endpoints the warnings show are needed, then set `Enforce`.
 
 ### Signing key fetching
 

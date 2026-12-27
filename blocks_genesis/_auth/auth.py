@@ -40,6 +40,7 @@ from blocks_genesis._auth.third_party_selector import (
     ThirdPartyProviderSelection,
     select as select_third_party_provider,
 )
+from blocks_genesis._auth.root_tenant_guard import guard_root_tenant
 from blocks_genesis._cache import CacheClient
 from blocks_genesis._cache.cache_provider import CacheProvider
 from blocks_genesis._delegation.context import AuthClaimsContext
@@ -407,7 +408,7 @@ async def authenticate(
     2. Resolve tenant ID (from claims or context)
     3. Load tenant configuration
     4. Validate token (primary or fallback, impersonation-aware)
-    5. Create and store BlocksContext with metadata
+    5. Create the BlocksContext, apply the root tenant guard, and store the context
     6. Set activity properties
 
     Raises HTTPException on authentication failure.
@@ -456,6 +457,8 @@ async def authenticate(
         )
         # The same predicate as the binding, so the two never disagree on odd values.
         blocks_context.impersonated = _is_impersonated(payload)
+
+    await guard_root_tenant(request, blocks_context, tenant, tenant_service)
 
     BlocksContextManager.set_context(blocks_context)
 
