@@ -307,7 +307,7 @@ Everything below is importable from the top-level `blocks_genesis` package.
 |---|---|
 | App and worker bootstrap | `fast_api_app`, `configure_lifespan`, `configure_genesis`, `close_lifespan`, `WorkerConsoleApp` |
 | Configuration | `load_configurations`, `get_configurations` |
-| Auth and context | `authorize`, `protected_endpoint`, `BlocksContext`, `BlocksContextManager` |
+| Auth and context | `authorize`, `protected_endpoint`, `has_permission`, `BlocksContext`, `BlocksContextManager` |
 | Tenancy | `Tenant`, `TenantService`, `get_tenant_service` |
 | Cache | `CacheClient`, `CacheProvider` |
 | Database | `DbContext`, `BaseEntity` |
@@ -321,6 +321,7 @@ Notes:
 
 - `authorize(resource_name, bypass_authorization=False)` returns a FastAPI dependency. `resource_name` is required unless `bypass_authorization=True`; a missing name on a protected endpoint raises `ValueError` at route definition time.
 - `protected_endpoint(resource_name)` signs the caller in and requires that one permission, like `[ProtectedEndPoint("...")]` in genesis-net. It is `authorize(resource_name)` without the bypass option.
+- `await has_permission(resource_name)` answers the same question for code that is not an HTTP route, such as a shared service or a background worker. It reads the current `BlocksContext` and is `False` when nobody is signed in there. A worker that rebuilds the context must pass `impersonated` and `original_tenant_id`, or an impersonated caller is checked in the wrong tenant.
 - A request is signed in once. Further `authorize(...)` or `protected_endpoint(...)` dependencies on it, such as a route's own on top of its router's, reuse that sign-in and only check their permission; every one of them must pass.
 - `get_tenant_service().get_root_tenant_id_async()` returns the root tenant's id, read from the root database (loaded once at startup, or on first call if that load failed); the sync `get_root_tenant_id()` returns the same stored id. Tenant updates on the cache channel never change it.
 - A tenant update on the cache channel only names the tenant: each process re-reads that tenant from the root database and never applies the message's own fields. A tenant missing or disabled there is dropped; if the read fails, the process keeps its current copy.
@@ -343,7 +344,7 @@ settings = get_configurations()
 
 ### Permission check mode
 
-`PermissionCheckMode` is an environment variable that decides what a missing permission does, for every `authorize("...")` and `protected_endpoint("...")` of the service. Case is ignored; a missing or unknown value means `Enforce`.
+`PermissionCheckMode` is an environment variable that decides what a missing permission does, for every `authorize("...")`, `protected_endpoint("...")` and `has_permission("...")` of the service. Case is ignored; a missing or unknown value means `Enforce`.
 
 | Value | A caller without the permission |
 |---|---|

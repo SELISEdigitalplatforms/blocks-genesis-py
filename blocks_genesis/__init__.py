@@ -27,6 +27,7 @@ from blocks_genesis._message.message_context import MessageContext
 from blocks_genesis._utilities.crypto_service import CryptoService
 from blocks_genesis._auth.auth import (
     authorize,
+    has_permission,
     protected_endpoint,
     resolve_subscription_usage,
     resolve_subscription_usage_snapshot,
@@ -101,6 +102,7 @@ __all__ = [
     "AzureServiceBusConfiguration",
     "authorize",
     "protected_endpoint",
+    "has_permission",
     "subscription_usage_snapshot",
     "resolve_subscription_usage",
     "resolve_subscription_usage_snapshot",

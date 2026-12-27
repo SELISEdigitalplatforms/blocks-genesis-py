@@ -1772,6 +1772,32 @@ def protected_endpoint(resource_name: str):
     return authorize(resource_name)
 
 
+async def has_permission(resource_name: str) -> bool:
+    """
+    Whether the caller in the current BlocksContext may use this permission, for code that is
+    not an HTTP route: a service several routes share, or a background worker.
+
+        if not await has_permission("my-service::reports::manage"):
+            ...  # refuse
+
+    Decides as protected_endpoint(resource_name) does, PermissionCheckMode and quota included,
+    but signs nobody in: False without a signed-in context. A worker that rebuilds the context
+    must keep `impersonated` and `original_tenant_id`, or an impersonated caller is checked in
+    the wrong tenant. Raises ValueError when resource_name is missing.
+    """
+    if not resource_name or not resource_name.strip():
+        raise ValueError("resource_name is required for a permission check")
+    context = BlocksContextManager.get_context()
+    if context is None or not context.is_authenticated:
+        return False
+    return await check_standard_access(
+        context=context,
+        resource_name=resource_name,
+        db_context=DbContext.get_provider(),
+        audit=permission_check_mode() is PermissionCheckMode.AUDIT,
+    )
+
+
 # ============================================================================
 # SUBSCRIPTION USAGE SNAPSHOT
 # ============================================================================

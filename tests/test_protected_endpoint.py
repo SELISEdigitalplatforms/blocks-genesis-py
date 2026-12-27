@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from unittest.mock import MagicMock, patch
 
 import blocks_genesis
-from blocks_genesis import AuthClaimsContext, authorize, protected_endpoint
+from blocks_genesis import AuthClaimsContext, authorize, has_permission, protected_endpoint
 from blocks_genesis._auth import auth, permission_check_mode as mode_module
 from blocks_genesis._auth.blocks_context import BlocksContextManager
 from blocks_genesis._tenant.tenant import Tenant
@@ -160,8 +160,58 @@ def test_there_is_no_way_to_bypass_it():
         protected_endpoint(MANAGE, bypass_authorization=True)
 
 
-def test_it_is_exported():
-    assert "protected_endpoint" in blocks_genesis.__all__
+def test_both_are_exported():
+    assert {"protected_endpoint", "has_permission"} <= set(blocks_genesis.__all__)
+
+
+# ---------------- has_permission(): the same answer outside a route ----------------
+
+def _signed_in(**fields):
+    BlocksContextManager.set_context(
+        BlocksContextManager.create(
+            **{"tenant_id": "A", "original_tenant_id": "A", "organization_id": "org1", "is_authenticated": True, **fields}
+        )
+    )
+
+
+@pytest.mark.parametrize("caller, allowed", [
+    ({"permissions": [MANAGE]}, True), ({"roles": ["editor"]}, True),
+    ({"permissions": [READ_KB], "roles": ["viewer"]}, False), ({}, False),
+])
+async def test_has_permission_decides_as_the_endpoint_does(world, caller, allowed):
+    _signed_in(**caller)
+    assert await has_permission(MANAGE) is allowed
+
+
+async def test_has_permission_looks_up_an_impersonated_caller_in_their_home_tenant(world):
+    _signed_in(roles=["editor"], tenant_id="C", impersonated=True)
+    assert await has_permission(MANAGE) is True
+    assert world.database.permission_reads == ["A"]
+
+
+@pytest.mark.parametrize("mode", ["Enforce", "Audit"])
+async def test_has_permission_is_false_when_nobody_is_signed_in(world, monkeypatch, mode):
+    monkeypatch.setenv("PermissionCheckMode", mode)
+    BlocksContextManager.clear_context()
+    assert await has_permission(MANAGE) is False
+    _signed_in(is_authenticated=False, permissions=[MANAGE])
+    assert await has_permission(MANAGE) is False
+
+
+async def test_has_permission_follows_audit_mode_but_keeps_the_quota(world, monkeypatch, caplog):
+    monkeypatch.setenv("PermissionCheckMode", "Audit")
+    _signed_in(roles=["viewer"])
+    with caplog.at_level(logging.WARNING):
+        assert await has_permission(MANAGE) is True
+    assert [detail["resource"] for detail in _audited(caplog)] == [MANAGE]
+    _signed_in(permissions=[CAPPED])
+    assert await has_permission(CAPPED) is False
+
+
+@pytest.mark.parametrize("name", ["", "  ", None])
+async def test_has_permission_needs_a_name(name):
+    with pytest.raises(ValueError):
+        await has_permission(name)
 
 
 # ---------------- one sign-in per request ----------------
